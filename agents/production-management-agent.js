@@ -8,6 +8,7 @@ const { writeCaptionArtifacts } = require('../utils/kinetic-captions-service');
 const { buildNarrationBeats, buildShotTimeline, stripVocalTags } = require('../utils/narration-timeline');
 const { getVideoLanguageConfig } = require('../utils/language-config');
 const { VisionMatcherService, normalizeVisionMode } = require('../utils/vision-matcher-service');
+const { normalizeMotionIntensity } = require('../utils/anime-fx-service');
 
 class ProductionManagementAgent {
   constructor(db, credentials, options = {}) {
@@ -101,10 +102,11 @@ class ProductionManagementAgent {
       // Generate video content
       await this.generateVideoContent(productionData);
       
-      // Generate audio narration
+      // Generate audio narration first so EXACT 3-minute rule uses real TTS duration!
       await this.generateAudioNarration(productionData);
-      
-      // Generate captions
+      await this.applyStrictDurationFormatRule(productionData);
+
+      // Generate captions (dimensions & style match resolved Short <180s vs Long >=180s!)
       await this.generateCaptions(productionData);
       
       // Final assembly
@@ -308,6 +310,80 @@ class ProductionManagementAgent {
     else if (hoursUntilPublish < 48) priority += 10;
     
     return Math.min(100, priority);
+  }
+
+  formatTimestampMMSS(seconds = 0) {
+    const s = Math.max(0, Math.floor(Number(seconds) || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+    return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+  }
+
+  async applyStrictDurationFormatRule(productionData) {
+    // STRICT 3-MINUTE RULE:
+    //   actualDuration < 180s (2:59 or below)  => Short (9:16, 1080x1920)
+    //   actualDuration >= 180s (3:00 or above) => Long  (16:9, 1920x1080)
+    let actualDuration = this.aiVideoGenerator.parseDurationSeconds(productionData.estimatedDuration) || 60;
+    const audioPath = productionData.assets?.audio?.path;
+    if (audioPath && await this.aiVideoGenerator.isUsableAudioFile(audioPath)) {
+      try {
+        actualDuration = await getMediaDuration(audioPath);
+      } catch (_err) { /* keep estimated */ }
+    }
+    const prevAspect = productionData.aspectRatio || this.resolveAspectRatio(productionData.strategy);
+    const isLong = actualDuration >= 180;
+    const nextAspect = isLong ? '16:9' : '9:16';
+    const nextRes = isLong ? '1920x1080' : '1080x1920';
+
+    productionData.aspectRatio = nextAspect;
+    productionData.contentFormat = isLong ? 'long' : 'short';
+    productionData.actualDurationSeconds = Number(actualDuration.toFixed(1));
+    productionData.estimatedDuration = this.formatTimestampMMSS(actualDuration);
+    if (productionData.assets?.video) {
+      productionData.assets.video.aspectRatio = nextAspect;
+      productionData.assets.video.orientation = isLong ? 'landscape' : 'portrait';
+      productionData.assets.video.resolution = nextRes;
+      productionData.assets.video.duration = productionData.estimatedDuration;
+    }
+
+    if (prevAspect !== nextAspect) {
+      this.logger.info(`Strict 3-min rule switched format: ${prevAspect} -> ${nextAspect} (actual TTS duration: ${actualDuration.toFixed(1)}s)`);
+    }
+
+    // Use subtle editorial lower-third subtitles on Long (>=180s) so faces stay unobstructed;
+    // keep punchy pop captions on Shorts (<180s)!
+    if (isLong) {
+      productionData.captionStyle = 'clean-bottom';
+      // Append clean YouTube chapter timestamps to SEO description for Long videos
+      const rawBeats = productionData.assets?.video?.shotTimeline || [];
+      if (rawBeats.length && productionData.seo) {
+        const totalWords = rawBeats.reduce((sum, b) => sum + Math.max(1, String(b.text || '').split(/\s+/).filter(Boolean).length), 0) || 1;
+        let seenWords = 0;
+        const chapters = [];
+        let lastLabel = '';
+        for (const b of rawBeats) {
+          const label = String(b.label || '').trim();
+          const t = (seenWords / totalWords) * actualDuration;
+          if (label && label !== lastLabel && (!chapters.length || t - chapters[chapters.length - 1].t >= 12)) {
+            chapters.push({ t, label: label.slice(0, 48) });
+            lastLabel = label;
+          }
+          seenWords += Math.max(1, String(b.text || '').split(/\s+/).filter(Boolean).length);
+        }
+        if (chapters.length >= 2) {
+          chapters[0].t = 0;
+          const chapterBlock = '\n\nChapters:\n' + chapters.map(c => `${this.formatTimestampMMSS(c.t)} ${c.label}`).join('\n');
+          const curDesc = String(productionData.seo.description || '');
+          if (!/Chapters:\s*\n00:00/i.test(curDesc)) {
+            productionData.seo.description = `${curDesc.trim()}${chapterBlock}`.slice(0, 4900);
+          }
+        }
+      }
+    } else if (!productionData.captionStyle || productionData.captionStyle === 'clean-bottom') {
+      productionData.captionStyle = 'kinetic-pop';
+    }
   }
 
   resolveAspectRatio(strategy = {}) {
@@ -814,8 +890,11 @@ class ProductionManagementAgent {
 
       const studioSettings = await this.aiVideoGenerator.getStudioMediaSettings().catch(() => ({ stored: {} }));
       const stored = studioSettings.stored || {};
-      const aspectRatio = productionData.aspectRatio || productionData.assets?.video?.aspectRatio || this.resolveAspectRatio(productionData.strategy);
+      const profile = await this.db.getChannelProfile?.().catch(() => ({})) || {};
+      const aspectRatio = actualDuration >= 180 ? '16:9' : '9:16';
       const isShort = aspectRatio === '9:16';
+      productionData.aspectRatio = aspectRatio;
+      const motionIntensity = normalizeMotionIntensity(stored.motion_fx_intensity);
       const rawBeats = productionData.assets?.video?.shotTimeline || [];
       const shotTimeline = rawBeats.length
         ? buildShotTimeline(
@@ -843,7 +922,10 @@ class ProductionManagementAgent {
           estimatedDuration: productionData.estimatedDuration,
           captionStyle: productionData.captionStyle,
           motionEffect: productionData.motionEffect,
+          motionIntensity,
+          channelName: profile.channel_name || '2D AI STUDIO',
           aspectRatio,
+          isShort,
           shotTimeline,
           burnCaptions: Boolean(productionData.assets?.captions?.burnPath || productionData.assets?.captions?.path),
           captionsPath: productionData.assets?.captions?.burnPath || productionData.assets?.captions?.path || null

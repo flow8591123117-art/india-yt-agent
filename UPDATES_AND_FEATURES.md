@@ -324,3 +324,29 @@ Added [website_test.md](website_test.md) documenting every clickable control, wo
 - Confirmed **`Scene Vision verification`** UI persistence across reload (`balanced → strict → reload → strict → balanced`).
 - Negative validation probes: **`7/7` clean `400`/`404`** (zero `500`).
 - Automated regression test suite: **`10/10` pass, `0` fail**.
+
+---
+
+## 16. Viral Research Upgrades: Strict 3-Min Rule, Character Motion FX & YouTube Packaging (2026-12-25)
+
+Built after analyzing **72 real YouTube Shorts** (`53` vertical, `48` anime/manga/manhwa, avg `51.9` char titles, `1.02–1.61s/shot`) and **58 Long videos** (`44` videos `≥ 2h`, top `18` `2.0–12.2h`, `18/18` horizontal `16:9`, avg `84.3` char titles, `1,767` char descriptions, `1.48–2.00s/shot` with `0.54s/shot` cold hooks):
+
+- **Strict 3-Minute Format Auto-Switch (`agents/production-management-agent.js`)**:
+  - Measures **actual TTS audio duration** (`applyStrictDurationFormatRule()`) before caption generation & final assembly:
+    - `< 180s` (`2:59` or under) → **Short (`9:16`, `1080×1920`)**, `kinetic-pop` captions, persistent top hook header, seamless loop prompt.
+    - `>= 180s` (`3:00` or above) → **Long (`16:9`, `1920×1080`)**, `clean-bottom` subtle subtitles, corner series pill + channel watermark, subtle `LIKE & SUBSCRIBE` badge, auto-generated `Chapters:` timestamps appended to SEO description.
+- **Zero-Cost Procedural Character Movement & Anime FX (`utils/anime-fx-service.js`, `utils/ai-video-generator.js`)**:
+  - Sinusoidal breathing/floating camera drift (`sin`/`cos`), eased forward zoom-punch on highlight/`ARISE`/`Bankai` beats, and decaying impact micro-shake on action cuts.
+  - Disk-cached procedural looping FFmpeg overlays (`data/fx-cache/`), blended with `blend=all_mode=screen`:
+    - `speedlines`: radial anime action streaks (`action` / `hook` / `highlight` beats)
+    - `embers`: rising golden/violet aura sparks (`transformed` / `peak_form` / `epic` beats)
+    - `rain_dust`: cold drifting rain/dust streaks (`weak` / `injured` / `sad` beats)
+- **Channel Setup UI Control (`index.js`, `dashboard/index.html`, `dashboard/app.js`)**:
+  - Added **`Character movement & anime FX`** dropdown (`PUT /api/settings` key `motion_fx_intensity`: `high` | `subtle` | `off`, validated `400` on invalid values).
+- **Separate Short vs Long Packaging & Thumbnail Polish (`agents/script-writer-agent.js`, `agents/thumbnail-designer-agent.js`)**:
+  - Short rules: `<55` char curiosity title, seamless loop ending, `390–430` word cap on `short_3m` so real TTS stays strictly `< 180s`.
+  - Long rules: `70–95` char SEO title, `15s` explosive cold-hook climax teaser, mini-cliffhangers per section.
+  - Thumbnails now export optimized JPEG (`mozjpeg`) with a crisp top-right **`HINDI` / `ENGLISH` corner pill**.
+- **YouTube Thumbnail Upload Hardening (`agents/publishing-scheduling-agent.js`, `dashboard/app.js`)**:
+  - Explicit `mimeType`, readable stream (`fs.createReadStream`), automatic `<= 2MB` JPEG conversion via `sharp`.
+  - Persists `thumbnailUploadError` inside `scheduleEntry.metadata.thumbnailUploadError` and displays a clear warning banner inside the Review modal with the YouTube Studio phone verification step (`Settings → Channel → Feature eligibility → Intermediate features`).

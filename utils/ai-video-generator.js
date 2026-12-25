@@ -14,6 +14,7 @@ const { buildBurnFilter } = require('./kinetic-captions-service');
 const { normalizeCredentialInput, createGoogleGenAI } = require('./google-auth-service');
 const { buildShotTimeline, ensureMinimumShots, stripVocalTags } = require('./narration-timeline');
 const { generateSceneMoodTrack, generateTimelineSFXTrack } = require('./auto-music-service');
+const { AnimeFxService, normalizeMotionIntensity, selectFxKindForShot } = require('./anime-fx-service');
 const {
   isLoudnormEnabled,
   buildLoudnormFilter,
@@ -1010,6 +1011,16 @@ class AIVideoGenerator {
         if (s === 'peak_form') return 'PEAK FORM';
         return '';
       };
+      const motionIntensity = normalizeMotionIntensity(options.motionIntensity || 'high');
+      const channelName = String(options.channelName || '2D AI STUDIO').trim().slice(0, 26);
+      const rawPersistentTitle = String(script.title || script.metadata?.strategy?.topic || '').split('|')[0].trim().toUpperCase();
+      const persistentWords = rawPersistentTitle.split(/\s+/).filter(Boolean).slice(0, 7);
+      const splitAt = Math.max(1, Math.ceil(persistentWords.length / 2));
+      const persistentLine1 = persistentWords.slice(0, splitAt).join(' ').slice(0, 28);
+      const persistentLine2 = persistentWords.slice(splitAt).join(' ').slice(0, 28);
+      const primarySeries = String(shotTimeline[0]?.series || script.metadata?.strategy?.topic || '').split(':')[0].trim().toUpperCase().slice(0, 24);
+      let cursorSec = 0;
+
       if (imageAssets.length > 0) {
         for (let i = 0; i < shotTimeline.length; i++) {
           const shot = shotTimeline[i];
@@ -1027,15 +1038,26 @@ class AIVideoGenerator {
           const composedTag = showCharTag
             ? `${charName.toUpperCase().slice(0, 18)}${stateBadge ? ` · ${stateBadge}` : ''}`
             : '';
+          // Subtle floating LIKE/SUBSCRIBE pill only on Long videos (around 35% & 72% marks)
+          const showLikePill = !isShort && i > 4 && (i === Math.floor(shotTimeline.length * 0.35) || i === Math.floor(shotTimeline.length * 0.72));
+          const isColdHook = !isShort && cursorSec < 15;
           slideMeta.push({
             poolIdx: idx,
+            isShort,
             isHookSlide: i === 0,
-            hookBadge: i === 0 ? String(shot.series || script.metadata?.strategy?.topic || '').split(':')[0].trim().slice(0, 24) : '',
+            isColdHook,
+            showLikePill,
+            persistentLine1: isShort ? persistentLine1 : '',
+            persistentLine2: isShort ? persistentLine2 : '',
+            hookBadge: i === 0 ? (String(shot.series || primarySeries).split(':')[0].trim().slice(0, 24)) : '',
             hookHeadline: i === 0 ? String(script.title || '').split(':')[0].trim().slice(0, 34) : '',
             charTag: composedTag,
             characterState: charState,
-            seriesTag: String(shot.series || '').trim().toUpperCase().slice(0, 26)
+            seriesTag: String(shot.series || primarySeries).trim().toUpperCase().slice(0, 24),
+            channelName,
+            fxKind: selectFxKindForShot(shot)
           });
+          cursorSec += Number(shot.duration) || 2.5;
         }
       }
 
@@ -1059,7 +1081,7 @@ class AIVideoGenerator {
         const renderedCache = new Map();
         for (let i = 0; i < shotTimeline.length; i++) {
           const meta = slideMeta[i] || {};
-          const cacheKey = `${meta.poolIdx}|${meta.isHookSlide ? 'H' : ''}|${meta.charTag || ''}|${meta.characterState || ''}`;
+          const cacheKey = `${meta.poolIdx}|${meta.isHookSlide ? 'H' : ''}|${meta.isColdHook ? 'C' : ''}|${meta.showLikePill ? 'L' : ''}|${meta.charTag || ''}|${meta.characterState || ''}`;
           if (renderedCache.has(cacheKey)) {
             stills.push(renderedCache.get(cacheKey));
             continue;
@@ -1088,13 +1110,16 @@ class AIVideoGenerator {
       }
 
       const shotDurations = stills.length === shotTimeline.length ? shotTimeline.map(s => s.duration) : null;
-      const shotHighlights = stills.length === shotTimeline.length ? shotTimeline.map(s => Boolean(s.isHighlight || s.mood === 'action')) : null;
+      const shotHighlights = stills.length === shotTimeline.length ? shotTimeline.map(s => Boolean(s.isHighlight || s.mood === 'action' || s.characterState === 'peak_form')) : null;
+      const shotFxKinds = stills.length === shotTimeline.length ? shotTimeline.map(s => selectFxKindForShot(s)) : null;
 
       const videoPath = outputPath.replace('.mp4', '_visual.mp4');
       await this.renderSlidesToVideo(stills, duration, videoPath, {
         motionEffect: options.motionEffect || process.env.VIDEO_MOTION_EFFECT || 'kenburns',
+        motionIntensity,
         shotDurations,
         shotHighlights,
+        shotFxKinds,
         width: frame.width,
         height: frame.height,
         isShort
@@ -1123,26 +1148,38 @@ class AIVideoGenerator {
     }
   }
 
-  buildKenBurnsFilter(inputIndex, frames, width, height, variant = 0) {
+  buildKenBurnsFilter(inputIndex, frames, width, height, variant = 0, motionMeta = {}) {
     const safeFrames = Math.max(30, Math.round(frames));
-    const scaleW = Math.round(width * 1.25);
-    const scaleH = Math.round(height * 1.25);
-    // Anchor vertical zoom in upper third (0.28) so anime/manga character faces and eyes stay framed.
-    const faceSafeY = "max(0,min(ih-ih/zoom,ih*0.28-(ih/zoom)*0.28))";
+    const intensity = normalizeMotionIntensity(motionMeta.motionIntensity || 'high');
+    const isHit = Boolean(motionMeta.isHighlight);
+    const scaleFactor = intensity === 'high' ? 1.28 : 1.20;
+    const scaleW = Math.round(width * scaleFactor);
+    const scaleH = Math.round(height * scaleFactor);
+    // Breathing / floating sinusoidal micro-sway + eased zoom-punch + impact shake on action/twist beats!
+    const amp = intensity === 'high' ? 1.0 : (intensity === 'subtle' ? 0.45 : 0);
+    const breathY = amp > 0 ? `+${(10 * amp).toFixed(1)}*sin(on*0.09)` : '';
+    const breathX = amp > 0 ? `+${(14 * amp).toFixed(1)}*cos(on*0.06)` : '';
+    // Sharp decaying micro-shake during first 0.25s (8 frames) on impact/action/peak beats
+    const shakeX = isHit && amp > 0 ? `+if(lt(on,10),${(18 * amp).toFixed(0)}*sin(on*2.9)*exp(-on*0.3),0)` : '';
+    const shakeY = isHit && amp > 0 ? `+if(lt(on,10),${(12 * amp).toFixed(0)}*cos(on*3.4)*exp(-on*0.3),0)` : '';
+    const faceSafeY = `max(0,min(ih-ih/zoom,ih*0.28-(ih/zoom)*0.28${breathY}${shakeY}))`;
+    const centerX = `max(0,min(iw-iw/zoom,iw/2-(iw/zoom/2)${breathX}${shakeX}))`;
     const mode = variant % 4;
     let zoompan;
-    if (mode === 0) {
-      // Smooth dynamic zoom in toward upper-center face region (keeps corner tags inside safe margin)
-      zoompan = `zoompan=z='1.0+0.12*(on/${safeFrames})':x='iw/2-(iw/zoom/2)':y='${faceSafeY}':d=${safeFrames}:s=${width}x${height}:fps=30`;
+    if (intensity === 'off') {
+      zoompan = `zoompan=z='1.0':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${safeFrames}:s=${width}x${height}:fps=30`;
+    } else if (isHit && intensity === 'high') {
+      // Punchy eased zoom-in burst on highlight/ARISE/Bankai beats (2.5D forward punch!)
+      zoompan = `zoompan=z='1.06+0.14*(1-pow(1-min(1,on/${Math.max(12, Math.round(safeFrames * 0.45))}),3))':x='${centerX}':y='${faceSafeY}':d=${safeFrames}:s=${width}x${height}:fps=30`;
+    } else if (mode === 0) {
+      zoompan = `zoompan=z='1.02+0.11*(on/${safeFrames})':x='${centerX}':y='${faceSafeY}':d=${safeFrames}:s=${width}x${height}:fps=30`;
     } else if (mode === 1) {
-      // Smooth zoom out revealing full scene while keeping face safe
-      zoompan = `zoompan=z='1.12-0.12*(on/${safeFrames})':x='iw/2-(iw/zoom/2)':y='${faceSafeY}':d=${safeFrames}:s=${width}x${height}:fps=30`;
+      zoompan = `zoompan=z='1.13-0.11*(on/${safeFrames})':x='${centerX}':y='${faceSafeY}':d=${safeFrames}:s=${width}x${height}:fps=30`;
     } else if (mode === 2) {
-      // Subtle horizontal pan across character scene
-      zoompan = `zoompan=z='1.08':x='(iw-iw/zoom)*(on/${safeFrames})':y='${faceSafeY}':d=${safeFrames}:s=${width}x${height}:fps=30`;
+      const panX = `max(0,min(iw-iw/zoom,(iw-iw/zoom)*(0.2+0.6*(on/${safeFrames}))${breathX}))`;
+      zoompan = `zoompan=z='1.10':x='${panX}':y='${faceSafeY}':d=${safeFrames}:s=${width}x${height}:fps=30`;
     } else {
-      // Subtle vertical reveal starting from face/top down
-      zoompan = `zoompan=z='1.08':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*0.40*(on/${safeFrames})':d=${safeFrames}:s=${width}x${height}:fps=30`;
+      zoompan = `zoompan=z='1.10':x='${centerX}':y='max(0,min(ih-ih/zoom,(ih-ih/zoom)*0.36*(on/${safeFrames})${breathY}))':d=${safeFrames}:s=${width}x${height}:fps=30`;
     }
     return `[${inputIndex}:v]scale=${scaleW}:${scaleH}:force_original_aspect_ratio=increase,crop=${scaleW}:${scaleH},${zoompan},setpts=PTS-STARTPTS,setsar=1,format=yuv420p[s${inputIndex}]`;
   }
@@ -1162,6 +1199,8 @@ class AIVideoGenerator {
       requestedDurations.every(duration => Number.isFinite(duration) && duration > 0)
     );
     const highlights = Array.isArray(options.shotHighlights) ? options.shotHighlights : [];
+    const fxKinds = Array.isArray(options.shotFxKinds) ? options.shotFxKinds : [];
+    const motionIntensity = normalizeMotionIntensity(options.motionIntensity || 'high');
 
     // Render long timelines in bounded chunks so Android/Termux RAM never overflows.
     const maxShots = Number(options.maxShotsPerRender) || 24;
@@ -1171,11 +1210,13 @@ class AIVideoGenerator {
         const partStills = stills.slice(start, start + maxShots);
         const partDurations = requestedDurations.slice(start, start + maxShots);
         const partHighlights = highlights.slice(start, start + maxShots);
+        const partFx = fxKinds.slice(start, start + maxShots);
         const partPath = videoPath.replace(/\.mp4$/i, `_part_${parts.length}.mp4`);
         await this.renderSlidesToVideo(partStills, partDurations.reduce((sum, value) => sum + value, 0), partPath, {
           ...options,
           shotDurations: partDurations,
           shotHighlights: partHighlights,
+          shotFxKinds: partFx,
           maxShotsPerRender: 0
         });
         parts.push(partPath);
@@ -1226,7 +1267,10 @@ class AIVideoGenerator {
       for (let i = 0; i < stills.length; i++) {
         const frames = Math.max(30, Math.round(inputDurations[i] * 30));
         args.push('-i', stills[i]);
-        filters.push(this.buildKenBurnsFilter(i, frames, width, height, i));
+        filters.push(this.buildKenBurnsFilter(i, frames, width, height, i, {
+          motionIntensity,
+          isHighlight: Boolean(highlights[i])
+        }));
       }
       if (stills.length === 1) {
         args.push(
@@ -1248,7 +1292,38 @@ class AIVideoGenerator {
         filters.push(`${prev}[s${i}]xfade=transition=${transition}:duration=${fade}:offset=${offsets[i].toFixed(2)}${out}`);
         prev = out;
       }
-      filters.push(`${prev}format=yuv420p[vfinal]`);
+      // Composite procedural animated anime FX (speedlines / embers / rain_dust) across this chunk!
+      let finalLabel = prev;
+      if (motionIntensity !== 'off' && fxKinds.length > 0) {
+        try {
+          const fxSvc = new AnimeFxService();
+          // Pick dominant FX for this chunk (keeps FFmpeg graph super fast on Termux!)
+          const counts = {};
+          for (const k of fxKinds) { if (k) counts[k] = (counts[k] || 0) + 1; }
+          const dominantFx = Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+          if (dominantFx) {
+            const fxClip = await fxSvc.ensureFxClip(dominantFx, width, height);
+            if (fxClip) {
+              const fxIdx = stills.length;
+              const fxOpacity = dominantFx === 'speedlines'
+                ? (motionIntensity === 'high' ? 0.24 : 0.12)
+                : (motionIntensity === 'high' ? 0.46 : 0.25);
+              args.push('-stream_loop', '-1', '-i', fxClip);
+              filters.push(
+                `${prev}format=gbrp[fxbase]`,
+                `[${fxIdx}:v]scale=${width}:${height},format=gbrp[fxov]`,
+                `[fxbase][fxov]blend=all_mode=screen:all_opacity=${fxOpacity.toFixed(2)}:shortest=1,format=yuv420p[vfinal]`
+              );
+              finalLabel = '[vfinal]';
+            }
+          }
+        } catch (fxErr) {
+          this.logger.warn(`Ambient anime FX skipped: ${fxErr.message}`);
+        }
+      }
+      if (finalLabel !== '[vfinal]') {
+        filters.push(`${finalLabel}format=yuv420p[vfinal]`);
+      }
       args.push(
         '-filter_complex', filters.join(';'),
         '-map', '[vfinal]',
@@ -1329,14 +1404,33 @@ class AIVideoGenerator {
     if (options.cleanVisualSlides && Array.isArray(visualAssets) && visualAssets.length > 0) {
       const cleanSlides = visualAssets.map((src, index) => {
         const meta = slideMeta[index] || {};
-        const hookOverlay = meta.isHookSlide && (meta.hookHeadline || meta.hookBadge)
+        const isShortSlide = meta.isShort !== undefined ? Boolean(meta.isShort) : isVertical;
+        const persistentHook = isShortSlide && (meta.persistentLine1 || meta.persistentLine2)
+          ? `<div class="persistent-hook">
+              ${meta.persistentLine1 ? `<div class="ph-line1">${esc(meta.persistentLine1)}</div>` : ''}
+              ${meta.persistentLine2 ? `<div class="ph-line2">${esc(meta.persistentLine2)}</div>` : ''}
+            </div>`
+          : '';
+        const hookOverlay = !isShortSlide && meta.isHookSlide && (meta.hookHeadline || meta.hookBadge)
           ? `<div class="hook-overlay">
               ${meta.hookBadge ? `<div class="hook-badge">${esc(meta.hookBadge)}</div>` : ''}
               ${meta.hookHeadline ? `<div class="hook-title">${esc(meta.hookHeadline)}</div>` : ''}
             </div>`
           : '';
+        const coldHookPill = !isShortSlide && meta.isColdHook && !meta.isHookSlide
+          ? `<div class="cold-hook-pill">▶ COMING UP</div>`
+          : '';
+        const longSeriesPill = !isShortSlide && meta.seriesTag
+          ? `<div class="long-series-pill">${esc(meta.seriesTag)}</div>`
+          : '';
+        const longWatermark = !isShortSlide && meta.channelName
+          ? `<div class="long-watermark">${esc(meta.channelName)}</div>`
+          : '';
+        const likePill = !isShortSlide && meta.showLikePill
+          ? `<div class="like-pill">👍 LIKE &amp; SUBSCRIBE</div>`
+          : '';
         const charOverlay = !meta.isHookSlide && meta.charTag
-          ? `<div class="char-tag">${esc(meta.charTag)}</div>`
+          ? `<div class="char-tag${!isShortSlide ? ' char-tag-long' : ''}">${esc(meta.charTag)}</div>`
           : '';
         const stateClass = ['weak', 'injured', 'training', 'transformed', 'peak_form'].includes(meta.characterState)
           ? ` state-${meta.characterState}`
@@ -1347,7 +1441,12 @@ class AIVideoGenerator {
         <div class="backdrop-scrim"></div>
         <img class="background-image clean-foreground" src="${src}" />
         <div class="cinema-vignette"></div>
+        ${persistentHook}
         ${hookOverlay}
+        ${coldHookPill}
+        ${longSeriesPill}
+        ${longWatermark}
+        ${likePill}
         ${charOverlay}
     </div>`;
       }).join('');
@@ -1464,20 +1563,109 @@ class AIVideoGenerator {
             -webkit-text-stroke: 3px #000;
             text-shadow: 0 8px 24px rgba(0,0,0,0.92);
         }
+        .persistent-hook {
+            position: absolute;
+            top: 96px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 5;
+            text-align: center;
+            width: 90%;
+            pointer-events: none;
+        }
+        .ph-line1 {
+            color: #ffffff;
+            font-weight: 900;
+            font-size: 40px;
+            line-height: 1.05;
+            text-transform: uppercase;
+            -webkit-text-stroke: 3px #000000;
+            text-shadow: 0 5px 16px rgba(0,0,0,0.92);
+        }
+        .ph-line2 {
+            color: #fde047;
+            font-weight: 900;
+            font-size: 50px;
+            line-height: 1.06;
+            text-transform: uppercase;
+            -webkit-text-stroke: 3.5px #000000;
+            text-shadow: 0 6px 20px rgba(0,0,0,0.95);
+            margin-top: 2px;
+        }
+        .long-series-pill {
+            position: absolute;
+            top: 34px;
+            left: 44px;
+            z-index: 4;
+            background: rgba(10,12,20,0.78);
+            color: #ffffff;
+            border: 1px solid rgba(255,255,255,0.22);
+            border-left: 5px solid #facc15;
+            font-size: 20px;
+            font-weight: 800;
+            letter-spacing: 1.4px;
+            padding: 8px 18px;
+            border-radius: 6px;
+            box-shadow: 0 6px 20px rgba(0,0,0,0.55);
+        }
+        .long-watermark {
+            position: absolute;
+            bottom: 34px;
+            right: 44px;
+            z-index: 4;
+            color: rgba(255,255,255,0.68);
+            font-size: 22px;
+            font-weight: 900;
+            letter-spacing: 2px;
+            text-transform: uppercase;
+            text-shadow: 0 3px 10px rgba(0,0,0,0.95);
+        }
+        .cold-hook-pill {
+            position: absolute;
+            top: 34px;
+            right: 44px;
+            z-index: 4;
+            background: rgba(220,38,38,0.92);
+            color: #fff;
+            font-size: 18px;
+            font-weight: 900;
+            letter-spacing: 1.5px;
+            padding: 8px 18px;
+            border-radius: 999px;
+            box-shadow: 0 6px 20px rgba(220,38,38,0.5);
+        }
+        .like-pill {
+            position: absolute;
+            bottom: 92px;
+            left: 44px;
+            z-index: 5;
+            background: rgba(220,38,38,0.92);
+            color: #fff;
+            font-size: 20px;
+            font-weight: 900;
+            letter-spacing: 1px;
+            padding: 10px 22px;
+            border-radius: 999px;
+            box-shadow: 0 10px 28px rgba(0,0,0,0.65);
+        }
         .char-tag {
             position: absolute;
-            top: ${isVertical ? '195px' : '72px'};
-            left: ${isVertical ? '96px' : '96px'};
+            top: ${isVertical ? '250px' : '88px'};
+            left: ${isVertical ? '96px' : '44px'};
             z-index: 4;
             background: rgba(10,12,20,0.82);
             color: #fde047;
             border-left: 6px solid #ef4444;
-            font-size: ${isVertical ? '30px' : '24px'};
+            font-size: ${isVertical ? '28px' : '22px'};
             font-weight: 900;
             letter-spacing: 1.5px;
-            padding: ${isVertical ? '10px 22px' : '8px 18px'};
+            padding: ${isVertical ? '9px 20px' : '7px 16px'};
             border-radius: 4px 10px 10px 4px;
             box-shadow: 0 10px 26px rgba(0,0,0,0.65);
+        }
+        .char-tag.char-tag-long {
+            top: 90px;
+            left: 44px;
         }
     </style>
 </head>

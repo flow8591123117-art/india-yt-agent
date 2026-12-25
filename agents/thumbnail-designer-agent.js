@@ -150,9 +150,16 @@ class ThumbnailDesignerAgent {
     const width = 1280;
     const height = 720;
     const marker = suffix ? `_${suffix}` : '';
-    const outputPath = path.join(__dirname, '..', 'uploads', 'thumbnails', `thumbnail_art${marker}_${Date.now()}.png`);
+    const outputPath = path.join(__dirname, '..', 'uploads', 'thumbnails', `thumbnail_art${marker}_${Date.now()}.jpg`);
     const resolved = await this.resolveCharacterVisualsForScript(script);
     if (!resolved.visuals.length) return null;
+
+    const langCode = String(script?.metadata?.strategy?.videoLanguage || 'hinglish').toLowerCase();
+    const langPillText = langCode === 'english' ? 'ENGLISH' : 'HINDI';
+    const langPillSvg = `<g>
+      <rect x="${width - 178}" y="26" width="150" height="48" rx="24" fill="#ffffff" stroke="#000000" stroke-width="5"/>
+      <text x="${width - 103}" y="60" text-anchor="middle" font-family="Arial Black, Impact, Arial, sans-serif" font-size="28" font-weight="900" fill="#0b0d14">${langPillText}</text>
+    </g>`;
 
     const hookText = this.escapeXml(this.buildHookText(script, resolved.isVs));
     const badgeText = this.escapeXml(
@@ -206,6 +213,7 @@ class ThumbnailDesignerAgent {
           <rect x="310" y="516" width="660" height="46" rx="23" fill="rgba(5,6,11,0.84)" stroke="#facc15" stroke-width="2.5"/>
           <text x="640" y="548" text-anchor="middle" font-family="Arial, sans-serif" font-size="24" font-weight="800" fill="#fde047">${badgeText}</text>
           <text x="640" y="654" text-anchor="middle" font-family="Arial Black, Impact, Arial, sans-serif" font-size="${vsFontSize}" font-weight="900" fill="#ffffff" stroke="#000000" stroke-width="16" paint-order="stroke" letter-spacing="1">${hookText}</text>
+          ${langPillSvg}
         </svg>
       `);
 
@@ -215,7 +223,7 @@ class ThumbnailDesignerAgent {
           { input: rightImg, left: 640, top: 0 },
           { input: overlaySvg, left: 0, top: 0 }
         ])
-        .png()
+        .jpeg({ quality: 90, mozjpeg: true })
         .toFile(outputPath);
 
       return outputPath;
@@ -292,6 +300,7 @@ class ThumbnailDesignerAgent {
         <rect x="54" y="130" width="520" height="52" rx="26" fill="#dc2626"/>
         <text x="314" y="166" text-anchor="middle" font-family="Arial, sans-serif" font-size="26" font-weight="800" fill="#ffffff">${badgeText.slice(0, 26)}</text>
         ${textSvg}
+        ${langPillSvg}
       </svg>
     `);
 
@@ -300,7 +309,7 @@ class ThumbnailDesignerAgent {
         { input: heroImg, left: 700, top: 0 },
         { input: overlaySvg, left: 0, top: 0 }
       ])
-      .png()
+      .jpeg({ quality: 90, mozjpeg: true })
       .toFile(outputPath);
 
     return outputPath;

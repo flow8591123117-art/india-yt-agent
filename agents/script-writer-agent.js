@@ -170,11 +170,11 @@ Channel constraints: ${strategy.channelConstraints || 'none beyond the factual-s
 Preferred call to action: ${strategy.callToAction || 'invite the viewer to subscribe'}
 Keywords: ${(strategy.keywords || []).join(', ')}
 Research sources: ${JSON.stringify(strategy.researchSources || [])}
-Follow the length strictly (COUNT YOUR SPOKEN WORDS BEFORE RETURNING JSON):
-- For 45-58 seconds (Short): 12-16 rapid-fire beats total (MINIMUM 105 words, target 115-145 words, each beat 1.5-2.8s, explosive cold hook in first 2s!).
-- For 2:40-2:55 minutes (Extended Short): 6 rich sections with 6 beats each (MINIMUM 435 words, target 450-485 spoken words — Gemini TTS speaks ~2.7 words/sec so NEVER stop under 435 words!).
-- For 5-8 minutes (Medium): 6-8 sections with 4-6 beats each (MINIMUM 800 words, target 900-1200 words).
-- For 9-15 minutes (Long): 8-12 rich detailed sections with 7-9 beats each (MINIMUM 1450 words, target 1550-1950 words — Gemini TTS speaks ~2.7 words/sec!).
+Follow the length & format rules strictly (COUNT YOUR SPOKEN WORDS BEFORE RETURNING JSON):
+- For 45-58 seconds (Short, <180s, 9:16): 12-16 rapid-fire beats total (MINIMUM 105 words, target 115-145 words, each beat 1.2-2.4s). TITLE < 55 chars with curiosity punch! End with a SEAMLESS LOOP sentence whose meaning flows directly back into the opening hook sentence!
+- For 2:40-2:55 minutes (Extended Short, STRICTLY UNDER 180s = 2:59, 9:16): 5-6 tight sections with 5-6 beats each (target 390-430 spoken words, NEVER exceed 440 words so real Gemini TTS stays safely under 3:00!). TITLE < 58 chars with high curiosity! End with a seamless loop/cliffhanger!
+- For 5-8 minutes (Medium, 16:9): 6-8 sections with 4-6 beats each (MINIMUM 800 words, target 900-1200 words). TITLE 65-95 chars SEO-ready! Open with a 15-second explosive cold-hook climax teaser ("Toh yeh sab shuru kahan se hua...")!
+- For 9-15 minutes (Long, >=180s, 16:9): 8-12 rich detailed sections with 7-9 beats each (MINIMUM 1450 words, target 1550-1950 words — Gemini TTS speaks ~2.7 words/sec!). TITLE 70-95 chars SEO-ready ("Hook + Complete Story + Explained in Hindi")! Open with a 15-second high-hype cold-hook climax teaser + put mini-cliffhangers at the end of each section to hold viewers!
 Avoid fabricated statistics, unsupported claims, and fake urgency. If this is a fictional story/anime/manga/manhwa recap with no Research sources, return "claims": []. Otherwise list externally verifiable factual claims in claims using only exact URLs from Research sources.`;
 
     const lenKey = String(strategy.requestedLengthKey || '').toLowerCase();
@@ -252,7 +252,7 @@ Include "title": "${String(parsed.title || strategy.topic).replace(/"/g, '\\"')}
         throw new Error('AI script response missing required fields');
       }
 
-      const minWordsByKey = { short: 95, short_3m: 425, medium: 700, long: 1400 };
+      const minWordsByKey = { short: 95, short_3m: 375, medium: 700, long: 1400 };
       const minExpectedWords = minWordsByKey[lenKey] || 300;
       if (wordCountCheck < minExpectedWords && !strategy._expandedRetry && !isLong) {
         this.logger.warn(`AI script too short (${wordCountCheck} words < ${minExpectedWords} minimum for "${lenKey}"); requesting expanded version...`);

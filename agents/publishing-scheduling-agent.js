@@ -274,9 +274,19 @@ class PublishingSchedulingAgent {
     scheduleEntry.error = null;
     await this.db.updateScheduleEntry(scheduleEntry);
     
-    // Upload thumbnail
+    // Upload thumbnail with explicit MIME type, <=2MB JPEG check & visible error tracking
     if (metadata.thumbnail && metadata.thumbnail.path) {
-      await this.uploadThumbnail(videoId, metadata.thumbnail.path);
+      const thumbRes = await this.uploadThumbnail(videoId, metadata.thumbnail.path);
+      scheduleEntry.metadata = scheduleEntry.metadata || {};
+      if (thumbRes && !thumbRes.ok) {
+        scheduleEntry.thumbnailUploadError = thumbRes.error;
+        scheduleEntry.metadata.thumbnailUploadError = thumbRes.error;
+        await this.db.updateScheduleEntry(scheduleEntry);
+      } else {
+        scheduleEntry.thumbnailUploadError = null;
+        delete scheduleEntry.metadata.thumbnailUploadError;
+        await this.db.updateScheduleEntry(scheduleEntry);
+      }
     }
     
     // Upload captions
@@ -366,18 +376,39 @@ class PublishingSchedulingAgent {
   }
   async uploadThumbnail(videoId, thumbnailPath) {
     try {
-      const thumbnailBuffer = await fs.readFile(thumbnailPath);
-      
+      const sharp = require('sharp');
+      let uploadPath = thumbnailPath;
+      let mimeType = /\.png$/i.test(thumbnailPath) ? 'image/png' : 'image/jpeg';
+      const stat = await fs.stat(thumbnailPath);
+
+      // YouTube thumbnails.set requires <= 2MB and reliable JPEG/PNG MIME type
+      if (stat.size > 1.9 * 1024 * 1024 || mimeType === 'image/png') {
+        const tmpJpg = thumbnailPath.replace(/\.[^.]+$/, '_yt.jpg');
+        await sharp(thumbnailPath, { failOn: 'none' })
+          .resize(1280, 720, { fit: 'cover', position: 'centre' })
+          .jpeg({ quality: 88, mozjpeg: true })
+          .toFile(tmpJpg);
+        uploadPath = tmpJpg;
+        mimeType = 'image/jpeg';
+      }
+
       await this.youtube.thumbnails.set({
         videoId: videoId,
         media: {
-          body: thumbnailBuffer
+          mimeType,
+          body: fsSync.createReadStream(uploadPath)
         }
       });
-      
-      this.logger.info(`Thumbnail uploaded for video: ${videoId}`);
+
+      this.logger.info(`Thumbnail uploaded for video: ${videoId} (${mimeType})`);
+      return { ok: true, error: null };
     } catch (error) {
-      this.logger.error(`Failed to upload thumbnail: ${error.message}`);
+      const msg = String(error?.message || 'Thumbnail upload failed');
+      const hint = /permissions|custom video thumbnails/i.test(msg)
+        ? ' (Enable YouTube Studio -> Settings -> Channel -> Feature eligibility -> Intermediate features via phone verification.)'
+        : '';
+      this.logger.error(`Failed to upload thumbnail: ${msg}${hint}`);
+      return { ok: false, error: `${msg}${hint}` };
     }
   }
 

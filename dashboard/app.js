@@ -1009,6 +1009,7 @@ function populateSettings(profile = {}, settings = {}, providers = [], system = 
   const videoMapping = {
     videoLanguage: settings.video_language || 'hinglish',
     visionMatchMode: settings.vision_match_mode || 'balanced',
+    motionFxIntensity: settings.motion_fx_intensity || 'high',
     aiTextModel: settings.ai_text_model || '',
     ttsProvider: settings.tts_provider || 'auto',
     ttsVoice: settings.tts_voice || '',
@@ -1558,6 +1559,7 @@ async function openContent(productionId) {
             ` : item.assetUrls.thumbnail ? `<img src="${escapeHTML(item.assetUrls.thumbnail)}" alt="Generated thumbnail">` : '<div class="preview-placeholder">No playable preview was produced.</div>'}</div>
             ${renderReviewChecks(item.qualityChecks || [])}
             ${item.review_notes ? `<p class="review-notes">${escapeHTML(item.review_notes)}</p>` : ''}
+            ${item.schedule?.metadata?.thumbnailUploadError ? `<p class="review-inline-error" role="alert"><strong>Thumbnail upload warning:</strong> ${escapeHTML(item.schedule.metadata.thumbnailUploadError)}</p>` : ''}
           </div>
           <div class="editor">
             <label><span>Title</span><input name="title" maxlength="100" value="${escapeHTML(title)}" required></label>
@@ -2949,6 +2951,7 @@ $('#profile-form').addEventListener('submit', async event => {
       channel_timezone: values.timezone,
       video_language: values.videoLanguage || 'hinglish',
       vision_match_mode: values.visionMatchMode || 'balanced',
+      motion_fx_intensity: values.motionFxIntensity || 'high',
       ai_text_model: values.aiTextModel || '',
       tts_provider: values.ttsProvider || 'auto',
       tts_voice: values.ttsVoice || '',

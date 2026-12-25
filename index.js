@@ -2016,6 +2016,11 @@ class YouTubeAutomationAgent {
         if (!['strict', 'balanced', 'off'].includes(vMode)) return res.status(400).json({ error: 'Vision match mode must be strict, balanced, or off' });
         await this.db.setSetting('vision_match_mode', vMode);
       }
+      if (req.body?.motion_fx_intensity !== undefined) {
+        const mMode = String(req.body.motion_fx_intensity || 'high').trim().toLowerCase();
+        if (!['high', 'subtle', 'off'].includes(mMode)) return res.status(400).json({ error: 'Motion FX intensity must be high, subtle, or off' });
+        await this.db.setSetting('motion_fx_intensity', mMode);
+      }
       const provider = req.body?.video_provider;
       if (provider !== undefined) {
         const supported = ['slideshow', 'auto', 'seedance', 'minimax_h3', 'google_omni', 'kling', 'wan'];

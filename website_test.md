@@ -117,7 +117,8 @@
 | 40 | `Narration (TTS) provider`, `Preferred TTS voice`, `Default caption style`, `Default local motion`, `Video provider`, `Generation mode` | Persists all media pipeline options via `PUT /api/settings` | Live values match DB & next render uses them | Hardcoded override ignores UI | ✅ PASS |
 | 41 | `Clip duration mode` (`dynamic` / `fixed`), `Fixed clip duration`, `Min shot seconds`, `Max shot seconds`, `Paid seconds cap` | Controls dynamic pacing in UI | Rejects invalid values (`999`, `0.1`) with `400`; dynamic default active | Sticks on 1 clip for 2 min | ✅ PASS |
 | 42 | **`Scene Vision verification`** (`balanced` / `strict` / `off`) | Controls `vision_match_mode` in `PUT /api/settings` | Changed `balanced → strict` in UI, clicked `Save channel setup`, reloaded page → **`strict` persisted!** Invalid value returns `400` | Doesn't persist after reload | ✅ PASS |
-| 43 | `Background music track path`, `Music ducking bed volume`, `Pronunciation lexicon`, `Audio loudnorm` checkbox, `Save channel setup`, `Set dashboard API key` | Persists remaining settings | Saves cleanly with toast feedback | Missing toast or reset on reload | ✅ PASS |
+| 43 | **`Character movement & anime FX`** (`high` / `subtle` / `off`) | Controls `motion_fx_intensity` in `PUT /api/settings` | Saves breathing sway, shake, zoom-punch & organic `speedlines`/`embers`/`rain_dust` intensity; invalid value returns `400` | Doesn't persist or errors on render | ✅ PASS |
+| 44 | `Background music track path`, `Music ducking bed volume`, `Pronunciation lexicon`, `Audio loudnorm` checkbox, `Save channel setup`, `Set dashboard API key` | Persists remaining settings | Saves cleanly with toast feedback | Missing toast or reset on reload | ✅ PASS |
 
 ---
 
