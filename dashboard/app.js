@@ -1550,13 +1550,26 @@ async function openContent(productionId) {
     const experiment = data.packagingExperiment;
     const selectedTitleVariant = Number(data.selectedTitleVariant || 0);
     const selectedThumbnailVariant = Number(data.selectedThumbnailVariant || 0);
+    const rawRes = String(item.assets?.finalVideo?.resolution || item.assets?.video?.resolution || '').toLowerCase();
+    const resMatch = rawRes.match(/(\d+)\s*[x×]\s*(\d+)/);
+    const resW = resMatch ? Number(resMatch[1]) : 0;
+    const resH = resMatch ? Number(resMatch[2]) : 0;
+    const isVerticalVideo = Boolean(
+      (resW && resH && resH > resW) ||
+      item.aspectRatio === '9:16' ||
+      item.assets?.video?.aspectRatio === '9:16'
+    );
+    const previewLabel = resW && resH
+      ? `${resW}×${resH} · ${isVerticalVideo ? '9:16 Short' : '16:9 Long'}`
+      : (isVerticalVideo ? '9:16 Short' : '16:9 Video');
     const details = `
         <div class="content-layout">
           <div class="review-preview">
-            <div class="preview">${item.assetUrls.video ? `
-              <video controls preload="metadata" aria-label="Video preview" poster="${escapeHTML(item.assetUrls.thumbnail || '')}" src="${escapeHTML(item.assetUrls.video)}"></video>
+            <div class="preview${isVerticalVideo ? ' is-vertical' : ''}">${item.assetUrls.video ? `
+              <video controls playsinline preload="metadata" aria-label="Video preview" poster="${escapeHTML(item.assetUrls.thumbnail || '')}" src="${escapeHTML(item.assetUrls.video)}"></video>
               <div class="review-fallback" hidden>Preview unavailable <a download href="${escapeHTML(item.assetUrls.video)}">Download MP4</a></div>
             ` : item.assetUrls.thumbnail ? `<img src="${escapeHTML(item.assetUrls.thumbnail)}" alt="Generated thumbnail">` : '<div class="preview-placeholder">No playable preview was produced.</div>'}</div>
+            ${item.assetUrls.video ? `<div class="preview-meta-bar"><span data-preview-meta>${escapeHTML(previewLabel)}</span><a download href="${escapeHTML(item.assetUrls.video)}">Download MP4 ↗</a></div>` : ''}
             ${renderReviewChecks(item.qualityChecks || [])}
             ${item.review_notes ? `<p class="review-notes">${escapeHTML(item.review_notes)}</p>` : ''}
             ${item.schedule?.metadata?.thumbnailUploadError ? `<p class="review-inline-error" role="alert"><strong>Thumbnail upload warning:</strong> ${escapeHTML(item.schedule.metadata.thumbnailUploadError)}</p>` : ''}
@@ -1624,7 +1637,17 @@ async function openContent(productionId) {
       </form>`;
     const form = $('#content-review-form');
     activateReviewTabs(form, lastTab);
+    const previewEl = form.querySelector('.preview');
     const video = form.querySelector('.preview video');
+    const previewMetaEl = form.querySelector('[data-preview-meta]');
+    video?.addEventListener('loadedmetadata', () => {
+      if (!video.videoWidth || !video.videoHeight) return;
+      const vert = video.videoHeight > video.videoWidth;
+      previewEl?.classList.toggle('is-vertical', vert);
+      if (previewMetaEl) {
+        previewMetaEl.textContent = `${video.videoWidth}×${video.videoHeight} · ${vert ? '9:16 Short' : '16:9 Long'}`;
+      }
+    });
     video?.addEventListener('error', () => {
       video.controls = false;
       form.querySelector('.review-fallback').hidden = false;
