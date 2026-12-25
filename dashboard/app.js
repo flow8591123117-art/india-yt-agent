@@ -1007,6 +1007,8 @@ function populateSettings(profile = {}, settings = {}, providers = [], system = 
   if ($('#stock-broll-enabled')) $('#stock-broll-enabled').checked = settings.stock_broll_enabled !== 'false';
   if ($('#audio-loudnorm')) $('#audio-loudnorm').checked = settings.audio_loudnorm !== 'false';
   const videoMapping = {
+    videoLanguage: settings.video_language || 'hinglish',
+    visionMatchMode: settings.vision_match_mode || 'balanced',
     aiTextModel: settings.ai_text_model || '',
     ttsProvider: settings.tts_provider || 'auto',
     ttsVoice: settings.tts_voice || '',
@@ -1014,8 +1016,11 @@ function populateSettings(profile = {}, settings = {}, providers = [], system = 
     videoMotionEffect: settings.video_motion_effect || 'kenburns',
     videoProvider: settings.video_provider || 'slideshow',
     videoGenerationMode: settings.video_generation_mode || 'hybrid',
-    videoClipDuration: settings.video_clip_duration || '8',
-    videoMaxGeneratedSeconds: settings.video_max_generated_seconds || '60',
+    videoClipDurationMode: settings.video_clip_duration_mode || 'dynamic',
+    videoClipDuration: settings.video_clip_duration ?? '',
+    videoMinShotSeconds: settings.video_min_shot_seconds || '1.5',
+    videoMaxShotSeconds: settings.video_max_shot_seconds || '6',
+    videoMaxGeneratedSeconds: settings.video_max_generated_seconds ?? '0',
     bgmTrackPath: settings.bgm_track_path || '',
     bgmVolume: settings.bgm_volume || '0.16',
     pronunciationLexicon: settings.pronunciation_lexicon || ''
@@ -1048,9 +1053,79 @@ function populateSettings(profile = {}, settings = {}, providers = [], system = 
   if (textStatusEl) {
     textStatusEl.textContent = system.textProvider?.provider
       ? `Active: ${system.textProvider.provider} (${system.textProvider.model || 'default'}).`
-      : 'Configure any AI text provider or local Ollama via npm run walkthrough.';
+      : 'Connect Gemini (Google Sign-In or API key) or OpenAI above.';
   }
+  loadAuthStatus().catch(() => {});
 }
+
+async function loadAuthStatus() {
+  if (!$('#auth-accounts-panel')) return;
+  const data = await api('/api/auth/status');
+  const auth = data?.auth || {};
+
+  // YouTube
+  const yt = auth.youtube || {};
+  const ytPill = $('#auth-pill-youtube');
+  const ytMeta = $('#auth-meta-youtube');
+  if (ytPill) {
+    ytPill.textContent = yt.connected ? 'Connected' : 'Disconnected';
+    ytPill.className = `auth-pill ${yt.connected ? 'ok' : 'off'}`;
+  }
+  if (ytMeta) {
+    ytMeta.textContent = yt.connected
+      ? `Channel: ${yt.channelTitle || 'Connected'}${yt.accountEmail ? ` (${yt.accountEmail})` : ''}`
+      : (yt.oauthClientConfigured ? 'OAuth client saved. Click Sign in with Google to connect YouTube.' : 'Save your Google OAuth Client ID & Secret below, then sign in.');
+  }
+  $('#auth-yt-logout')?.classList.toggle('hidden', !yt.connected);
+  if ($('#auth-yt-signin')) $('#auth-yt-signin').textContent = yt.connected ? 'Switch Google account' : 'Sign in with Google';
+  if ($('#auth-yt-redirect-hint')) $('#auth-yt-redirect-hint').textContent = `Upload client_secret_*.json (Desktop/Web). Redirect: ${location.origin}/api/auth/youtube/callback`;
+
+  // Gemini
+  const gm = auth.gemini || {};
+  const gmPill = $('#auth-pill-gemini');
+  const gmMeta = $('#auth-meta-gemini');
+  if (gmPill) {
+    gmPill.textContent = gm.connected ? (gm.activeMode === 'google_login' ? 'Google Sign-In' : 'API Key') : 'Disconnected';
+    gmPill.className = `auth-pill ${gm.connected ? 'ok' : 'off'}`;
+  }
+  if (gmMeta) {
+    const parts = [];
+    if (gm.oauthConnected) parts.push(`Google: ${gm.oauthAccountEmail || 'connected'}`);
+    if (gm.apiKeyConfigured) parts.push(`API key (${gm.apiKeySource || 'saved'})`);
+    gmMeta.textContent = parts.length ? `${parts.join(' · ')} · Model: ${gm.model || 'default'}` : 'Sign in with Google (upload JSON or share YouTube client) or paste a free Gemini API key.';
+  }
+  $('#auth-gm-logout')?.classList.toggle('hidden', !gm.oauthConnected);
+  $('#auth-gm-remove-key')?.classList.toggle('hidden', gm.apiKeySource !== 'credentials');
+  if ($('#auth-gm-signin')) $('#auth-gm-signin').textContent = gm.oauthConnected ? 'Switch Google account' : 'Sign in with Google';
+  if ($('#auth-gm-redirect-hint')) $('#auth-gm-redirect-hint').textContent = `Redirect: ${location.origin}/api/auth/gemini/callback`;
+
+  // OpenAI (optional)
+  const oa = auth.openai || {};
+  const oaPill = $('#auth-pill-openai');
+  const oaMeta = $('#auth-meta-openai');
+  if (oaPill) {
+    oaPill.textContent = oa.connected ? 'Connected' : 'Optional · Off';
+    oaPill.className = `auth-pill ${oa.connected ? 'ok' : 'opt'}`;
+  }
+  if (oaMeta) {
+    oaMeta.textContent = oa.connected
+      ? `Connected (${oa.apiKeySource || 'saved'} key · ${oa.model || 'default'}). Optional backup provider active.`
+      : 'Not required when Google Gemini is connected. OpenAI API requires an API key (no consumer Google OAuth).';
+  }
+  $('#auth-oa-logout')?.classList.toggle('hidden', !oa.connected || oa.apiKeySource === 'env');
+}
+
+function openOAuthPopup(url) {
+  const popup = window.open(url, 'yt-agent-oauth', 'width=520,height=680');
+  if (!popup) window.location.href = url;
+}
+
+window.addEventListener('message', event => {
+  if (event.origin !== location.origin || event.data?.type !== 'oauth_done') return;
+  showToast(event.data.ok ? 'Google account connected!' : 'Google sign-in did not complete.', event.data.ok ? 'success' : 'error');
+  loadAuthStatus().catch(() => {});
+  refreshDashboard(true);
+});
 
 const viewDescriptions = {
   overview: 'Review videos, check jobs and see upcoming releases.',
@@ -1495,8 +1570,9 @@ async function openContent(productionId) {
             </section>` : ''}
             <div class="form-grid two">
               <label><span>Publish time · local</span><input name="publishTime" type="datetime-local" value="${toLocalInput(publishTime)}"></label>
-              <label><span>Privacy</span><select name="privacyStatus">${selectOptions([['private', 'Private'], ['unlisted', 'Unlisted'], ['public', 'Public']], data.privacyStatus || 'private')}</select></label>
+              <label><span>Privacy</span><select name="privacyStatus">${selectOptions([['public', 'Public'], ['unlisted', 'Unlisted'], ['private', 'Private']], data.privacyStatus || 'public')}</select></label>
             </div>
+            <label><span>Publishing target</span><select name="scheduleTarget">${selectOptions([['youtube', 'Schedule directly on YouTube (auto-publishes at publish time)'], ['now', 'Publish live on YouTube now'], ['local', 'Queue locally only (upload later)']], data.scheduleTarget || 'youtube')}</select></label>
             <div class="review-confirmations">
               <label><input name="factChecked" type="checkbox" ${data.factChecked ? 'checked' : ''}> Facts and claims reviewed</label>
               <label><input name="rightsConfirmed" type="checkbox" ${data.rightsConfirmed ? 'checked' : ''}> Media rights confirmed</label>
@@ -1596,6 +1672,7 @@ function contentFormData() {
     tags: values.tags,
     publishTime: values.publishTime ? new Date(values.publishTime).toISOString() : undefined,
     privacyStatus: values.privacyStatus,
+    scheduleTarget: values.scheduleTarget || 'youtube',
     selectedTitleVariant: values.selectedTitleVariant,
     selectedThumbnailVariant: values.selectedThumbnailVariant,
     factChecked: form.elements.factChecked?.checked || false,
@@ -2120,8 +2197,19 @@ document.addEventListener('click', async event => {
     approve.disabled = true;
     try {
       if ($('#content-review-form').dataset.evidenceLocked !== 'true') await persistProvenance(approve.dataset.approveContent);
-      await mutate(`/api/content/${encodeURIComponent(approve.dataset.approveContent)}/approve`, 'POST', data, 'Content approved and scheduled.');
+      const approveRes = await api(`/api/content/${encodeURIComponent(approve.dataset.approveContent)}/approve`, { method: 'POST', body: JSON.stringify(data) });
+      const r = approveRes?.result || {};
+      if (r.directYouTubeError) {
+        showToast(`Approved locally (YouTube upload failed: ${r.directYouTubeError})`, 'error');
+      } else if (r.scheduledOnYouTube) {
+        showToast('Uploaded & scheduled directly on YouTube!', 'success');
+      } else if (r.youtubeUrl) {
+        showToast('Published live on YouTube!', 'success');
+      } else {
+        showToast('Content approved and scheduled.', 'success');
+      }
       $('#content-dialog').close();
+      await refreshDashboard(true);
     } catch (error) {
       const failures = error.data?.quality?.blockingFailures;
       const msg = failures ? `${error.message}: ${failures.join(', ')}` : (error.message || 'Approval failed.');
@@ -2226,6 +2314,10 @@ document.addEventListener('change', event => {
 $('#generate-button').addEventListener('click', () => {
   const form = $('#generate-form');
   const settings = ui.state?.settings || {};
+  const profile = ui.state?.profile || {};
+  if (!form.dataset.dirty && profile.default_style && form.elements.style) {
+    form.elements.style.value = profile.default_style;
+  }
   if (!form.dataset.dirty && settings.default_caption_style) {
     form.elements.captionStyle.value = settings.default_caption_style;
   }
@@ -2855,6 +2947,8 @@ $('#profile-form').addEventListener('submit', async event => {
       stock_broll_enabled: $('#stock-broll-enabled') ? $('#stock-broll-enabled').checked : true,
       audio_loudnorm: $('#audio-loudnorm') ? $('#audio-loudnorm').checked : true,
       channel_timezone: values.timezone,
+      video_language: values.videoLanguage || 'hinglish',
+      vision_match_mode: values.visionMatchMode || 'balanced',
       ai_text_model: values.aiTextModel || '',
       tts_provider: values.ttsProvider || 'auto',
       tts_voice: values.ttsVoice || '',
@@ -2862,8 +2956,11 @@ $('#profile-form').addEventListener('submit', async event => {
       video_motion_effect: values.videoMotionEffect || 'kenburns',
       video_provider: values.videoProvider,
       video_generation_mode: values.videoGenerationMode,
-      video_clip_duration: Number(values.videoClipDuration),
-      video_max_generated_seconds: Number(values.videoMaxGeneratedSeconds),
+      video_clip_duration_mode: values.videoClipDurationMode || 'dynamic',
+      video_clip_duration: values.videoClipDurationMode === 'fixed' ? Number(values.videoClipDuration || 0) : 0,
+      video_min_shot_seconds: Number(values.videoMinShotSeconds || 1.5),
+      video_max_shot_seconds: Number(values.videoMaxShotSeconds || 6),
+      video_max_generated_seconds: Number(values.videoMaxGeneratedSeconds || 0),
       bgm_track_path: values.bgmTrackPath || '',
       bgm_volume: values.bgmVolume ? Number(values.bgmVolume) : 0.16,
       pronunciation_lexicon: values.pronunciationLexicon || ''
@@ -2874,6 +2971,121 @@ $('#profile-form').addEventListener('submit', async event => {
 
 $('#api-key-button').addEventListener('click', () => {
   if (requestApiKey() !== null) showToast('Dashboard API key saved in this browser.');
+});
+
+// --- Connected Accounts actions (YouTube, Gemini, OpenAI) ---
+$('#auth-refresh-button')?.addEventListener('click', () => {
+  loadAuthStatus().then(() => showToast('Account status refreshed.')).catch(err => showToast(err.message, 'error'));
+});
+async function uploadOAuthJsonFile(fileInput, endpoint, serviceLabel) {
+  const file = fileInput?.files?.[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const res = await api(endpoint, {
+      method: 'POST',
+      body: JSON.stringify({ json: text })
+    });
+    showToast(`${serviceLabel} OAuth JSON loaded (${res.clientType || 'ok'}). Now click Sign in with Google!`, 'success');
+    await loadAuthStatus();
+  } catch (err) {
+    showToast(err.message || `Failed to upload ${serviceLabel} JSON.`, 'error');
+  } finally {
+    fileInput.value = '';
+  }
+}
+
+$('#auth-yt-json-file')?.addEventListener('change', event => {
+  uploadOAuthJsonFile(event.currentTarget, '/api/auth/youtube/upload-json', 'YouTube');
+});
+$('#auth-gm-json-file')?.addEventListener('change', event => {
+  uploadOAuthJsonFile(event.currentTarget, '/api/auth/gemini/upload-json', 'Gemini');
+});
+
+$('#auth-yt-save-client')?.addEventListener('click', async () => {
+  const clientId = $('#auth-yt-client-id').value.trim();
+  const clientSecret = $('#auth-yt-client-secret').value.trim();
+  if (!clientId || !clientSecret) return showToast('Enter both YouTube OAuth Client ID and Client Secret.', 'error');
+  try {
+    await mutate('/api/auth/youtube/client', 'POST', { clientId, clientSecret }, 'YouTube OAuth client saved.');
+    $('#auth-yt-client-secret').value = '';
+    await loadAuthStatus();
+  } catch (_err) { /* toast shown */ }
+});
+$('#auth-yt-signin')?.addEventListener('click', async () => {
+  try {
+    const res = await api('/api/auth/youtube/start', { method: 'POST', body: '{}' });
+    if (res?.authUrl) openOAuthPopup(res.authUrl);
+  } catch (err) { showToast(err.message, 'error'); }
+});
+$('#auth-yt-logout')?.addEventListener('click', async () => {
+  if (!confirm('Log out and disconnect your YouTube channel?')) return;
+  try {
+    await mutate('/api/auth/youtube/logout', 'POST', {}, 'YouTube channel disconnected.');
+    await loadAuthStatus();
+    await refreshDashboard(true);
+  } catch (_err) { /* toast shown */ }
+});
+$('#auth-gm-save-client')?.addEventListener('click', async () => {
+  const clientId = $('#auth-gm-client-id').value.trim();
+  const clientSecret = $('#auth-gm-client-secret').value.trim();
+  const projectId = $('#auth-gm-project-id').value.trim();
+  if (!clientId || !clientSecret) return showToast('Enter Gemini OAuth Client ID and Secret.', 'error');
+  try {
+    await mutate('/api/auth/gemini/client', 'POST', { clientId, clientSecret, projectId }, 'Gemini OAuth client saved.');
+    $('#auth-gm-client-secret').value = '';
+    await loadAuthStatus();
+  } catch (_err) { /* toast shown */ }
+});
+$('#auth-gm-signin')?.addEventListener('click', async () => {
+  try {
+    const res = await api('/api/auth/gemini/start', { method: 'POST', body: '{}' });
+    if (res?.authUrl) openOAuthPopup(res.authUrl);
+  } catch (err) { showToast(err.message, 'error'); }
+});
+$('#auth-gm-logout')?.addEventListener('click', async () => {
+  if (!confirm('Log out of Gemini Google Sign-In? (YouTube stays connected.)')) return;
+  try {
+    await mutate('/api/auth/gemini/logout', 'POST', {}, 'Gemini Google account logged out.');
+    await loadAuthStatus();
+    await refreshDashboard(true);
+  } catch (_err) { /* toast shown */ }
+});
+$('#auth-gm-save-key')?.addEventListener('click', async () => {
+  const apiKey = $('#auth-gm-api-key').value.trim();
+  if (!apiKey) return showToast('Enter your Gemini API key.', 'error');
+  try {
+    await mutate('/api/auth/gemini/api-key', 'POST', { apiKey }, 'Gemini API key saved.');
+    $('#auth-gm-api-key').value = '';
+    await loadAuthStatus();
+    await refreshDashboard(true);
+  } catch (_err) { /* toast shown */ }
+});
+$('#auth-gm-remove-key')?.addEventListener('click', async () => {
+  if (!confirm('Remove the saved Gemini API key?')) return;
+  try {
+    await mutate('/api/auth/gemini/api-key', 'DELETE', undefined, 'Gemini API key removed.');
+    await loadAuthStatus();
+    await refreshDashboard(true);
+  } catch (_err) { /* toast shown */ }
+});
+$('#auth-oa-connect')?.addEventListener('click', async () => {
+  const apiKey = $('#auth-oa-api-key').value.trim();
+  if (!apiKey.startsWith('sk-')) return showToast('Enter a valid OpenAI API key starting with sk-.', 'error');
+  try {
+    await mutate('/api/auth/openai/connect', 'POST', { apiKey }, 'OpenAI connected and verified!');
+    $('#auth-oa-api-key').value = '';
+    await loadAuthStatus();
+    await refreshDashboard(true);
+  } catch (_err) { /* toast shown */ }
+});
+$('#auth-oa-logout')?.addEventListener('click', async () => {
+  if (!confirm('Log out and remove the saved OpenAI key?')) return;
+  try {
+    await mutate('/api/auth/openai/logout', 'POST', {}, 'OpenAI disconnected.');
+    await loadAuthStatus();
+    await refreshDashboard(true);
+  } catch (_err) { /* toast shown */ }
 });
 
 function scheduleLiveRefresh() {

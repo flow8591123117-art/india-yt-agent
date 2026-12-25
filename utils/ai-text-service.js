@@ -1,5 +1,6 @@
 const OpenAI = require('openai');
 const { Logger } = require('./logger');
+const { normalizeCredentialInput, createGoogleGenAI } = require('./google-auth-service');
 
 const GEMINI_MODELS = [
   'gemini-4-hydrogen',
@@ -106,7 +107,8 @@ class AITextService {
     this._init(credentials || {}, allowEnv);
   }
 
-  _init(credentials, allowEnv = true) {
+  _init(input, allowEnv = true) {
+    const { credentials, tokens } = normalizeCredentialInput(input);
     const provider = credentials.aiProvider?.provider;
     const apiKey = credentials.aiProvider?.apiKey;
     const model = credentials.aiProvider?.model;
@@ -130,11 +132,10 @@ class AITextService {
       );
     }
 
-    if (credentials.gemini?.apiKey) {
-      return this._initGemini(
-        credentials.gemini.apiKey,
-        credentials.gemini.model || (allowEnv ? (process.env.GEMINI_MODEL || process.env.AI_MODEL) : null)
-      );
+    const geminiModel = credentials.gemini?.model || (allowEnv ? (process.env.GEMINI_MODEL || process.env.AI_MODEL) : null);
+    const geminiClient = createGoogleGenAI({ credentials, tokens }, { allowEnvFallback: allowEnv });
+    if (geminiClient && (credentials.gemini?.apiKey || tokens.gemini?.refresh_token)) {
+      return this._initGeminiClient(geminiClient, geminiModel, tokens.gemini?.refresh_token && credentials.gemini?.preferredAuthMode === 'google_login' ? 'google_login' : (credentials.gemini?.apiKey ? 'api_key' : 'google_login'));
     }
 
     if (allowEnv) {
@@ -166,17 +167,23 @@ class AITextService {
     this.defaultModel = model || preset.defaultModel;
     this.model = this.defaultModel;
     this.providerName = preset.name;
+    this.authMode = 'api_key';
     this.logger.info(`${preset.name} initialized (model: ${this.model})`);
+  }
+
+  _initGeminiClient(client, model, authMode = 'google_login') {
+    this.gemini = client;
+    this.defaultModel = model || GEMINI_DEFAULT_MODEL;
+    this.model = this.defaultModel;
+    this.providerName = authMode === 'google_login' ? 'Google Gemini (Google Sign-In)' : 'Google Gemini';
+    this.authMode = authMode;
+    this.logger.info(`Gemini initialized via ${authMode} (model: ${this.model})`);
   }
 
   _initGemini(apiKey, model) {
     try {
       const { GoogleGenAI } = require('@google/genai');
-      this.gemini = new GoogleGenAI({ apiKey });
-      this.defaultModel = model || GEMINI_DEFAULT_MODEL;
-      this.model = this.defaultModel;
-      this.providerName = 'Google Gemini';
-      this.logger.info(`Gemini initialized (model: ${this.model})`);
+      this._initGeminiClient(new GoogleGenAI({ apiKey }), model, 'api_key');
     } catch (error) {
       this.logger.error('Failed to initialize Gemini:', error.message);
     }

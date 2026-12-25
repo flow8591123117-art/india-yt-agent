@@ -11,11 +11,21 @@ const { runFFmpeg, getMediaDuration, checkFFmpeg, ffmpegInstallHint } = require(
 const { MediaGenerationService } = require('./media-generation-service');
 const { StockBRollService } = require('./stock-broll-service');
 const { buildBurnFilter } = require('./kinetic-captions-service');
+const { normalizeCredentialInput, createGoogleGenAI } = require('./google-auth-service');
+const { buildShotTimeline, ensureMinimumShots, stripVocalTags } = require('./narration-timeline');
+const { generateSceneMoodTrack, generateTimelineSFXTrack } = require('./auto-music-service');
 const {
   isLoudnormEnabled,
   buildLoudnormFilter,
   applyPronunciationLexicon
 } = require('./audio-mastering-service');
+
+function resolveVideoFrame(aspectRatio = '16:9') {
+  if (String(aspectRatio || '').trim() === '9:16') {
+    return { width: 1080, height: 1920, orientation: 'portrait', aspectRatio: '9:16' };
+  }
+  return { width: 1920, height: 1080, orientation: 'landscape', aspectRatio: '16:9' };
+}
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_OPENAI_IMAGE_MODEL = 'gpt-image-2.6-flare';
@@ -74,7 +84,8 @@ function describeImageProviderError(provider, model, error) {
 class AIVideoGenerator {
   constructor(credentials, options = {}) {
     this.logger = new Logger('AIVideoGenerator');
-    const resolvedCredentials = credentials?.credentials || credentials || {};
+    const credentialContext = credentials || {};
+    const resolvedCredentials = normalizeCredentialInput(credentialContext).credentials;
     this.db = options.db || null;
     this.getMediaDuration = options.getMediaDuration || getMediaDuration;
     this.lastVideoResult = null;
@@ -86,9 +97,9 @@ class AIVideoGenerator {
     
     if (openaiKey) {
       this.openai = new OpenAI({ apiKey: openaiKey });
-      this.logger.info('OpenAI service initialized');
+      this.logger.info('OpenAI service initialized (optional)');
     } else {
-      this.logger.warn('OpenAI API key not found - AI features will be simulated');
+      this.logger.info('OpenAI API key not set (optional) - using Gemini or other configured providers');
     }
     
     if (replicateKey) {
@@ -98,16 +109,15 @@ class AIVideoGenerator {
       this.logger.warn('Replicate API key not found - advanced video generation unavailable');
     }
 
-    // Gemini media generation (images + native TTS) — free-tier alternative to OpenAI
-    const geminiKey = resolvedCredentials.gemini?.apiKey || process.env.GEMINI_API_KEY;
-    if (geminiKey) {
-      try {
-        const { GoogleGenAI } = require('@google/genai');
-        this.gemini = new GoogleGenAI({ apiKey: geminiKey });
+    // Gemini media generation (images + native TTS) — API key OR dedicated Gemini Google Sign-In
+    try {
+      const geminiClient = createGoogleGenAI(credentialContext, { allowEnvFallback: true });
+      if (geminiClient) {
+        this.gemini = geminiClient;
         this.logger.info('Gemini media service initialized (images + TTS)');
-      } catch (error) {
-        this.logger.warn('Failed to initialize Gemini media service:', error.message);
       }
+    } catch (error) {
+      this.logger.warn('Failed to initialize Gemini media service:', error.message);
     }
     
     // ElevenLabs configuration
@@ -127,7 +137,7 @@ class AIVideoGenerator {
     this.lastStockAssets = [];
 
     this.mediaGeneration = options.mediaGeneration || (this.db
-      ? new MediaGenerationService(this.db, resolvedCredentials, { logger: this.logger })
+      ? new MediaGenerationService(this.db, credentialContext, { logger: this.logger })
       : null);
   }
 
@@ -160,7 +170,7 @@ class AIVideoGenerator {
     ];
   }
 
-  buildTTSCandidates(preferred = 'auto', voiceOverride = null) {
+  buildTTSCandidates(preferred = 'auto', voiceOverride = null, ttsOptions = {}) {
     const openaiModel = process.env.OPENAI_TTS_MODEL || 'gpt-4o-mini-tts';
     const geminiModel = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts';
     const pool = [];
@@ -169,7 +179,7 @@ class AIVideoGenerator {
         id: 'elevenlabs',
         model: this.elevenLabsModel,
         localFree: false,
-        run: (spoken, out) => this.generateElevenLabsTTS(spoken, out, voiceOverride)
+        run: (spoken, out) => this.generateElevenLabsTTS(stripVocalTags(spoken), out, voiceOverride)
       });
     }
     if (this.gemini) {
@@ -177,7 +187,7 @@ class AIVideoGenerator {
         id: 'gemini',
         model: geminiModel,
         localFree: false,
-        run: (spoken, out) => this.generateGeminiTTS(spoken, out, voiceOverride)
+        run: (spoken, out) => this.generateGeminiTTS(spoken, out, voiceOverride, ttsOptions)
       });
     }
     if (this.openai) {
@@ -185,7 +195,7 @@ class AIVideoGenerator {
         id: 'openai',
         model: openaiModel,
         localFree: false,
-        run: (spoken, out) => this.generateOpenAITTS(spoken, out, voiceOverride)
+        run: (spoken, out) => this.generateOpenAITTS(stripVocalTags(spoken), out, voiceOverride)
       });
     }
     if (this.localTtsUrl) {
@@ -193,7 +203,7 @@ class AIVideoGenerator {
         id: 'local_tts',
         model: this.localTtsModel,
         localFree: true,
-        run: (spoken, out) => this.generateLocalOpenAITTS(spoken, out, voiceOverride)
+        run: (spoken, out) => this.generateLocalOpenAITTS(stripVocalTags(spoken), out, voiceOverride)
       });
     }
     if (this.edgeTtsVoice) {
@@ -201,7 +211,7 @@ class AIVideoGenerator {
         id: 'edge_tts',
         model: voiceOverride || this.edgeTtsVoice,
         localFree: true,
-        run: (spoken, out) => this.generateEdgeTTS(spoken, out, voiceOverride)
+        run: (spoken, out) => this.generateEdgeTTS(stripVocalTags(spoken), out, voiceOverride)
       });
     }
     if (this.piperModelPath) {
@@ -209,7 +219,7 @@ class AIVideoGenerator {
         id: 'piper',
         model: path.basename(this.piperModelPath),
         localFree: true,
-        run: (spoken, out) => this.generatePiperTTS(spoken, out)
+        run: (spoken, out) => this.generatePiperTTS(stripVocalTags(spoken), out)
       });
     }
 
@@ -243,7 +253,10 @@ class AIVideoGenerator {
     const spokenText = applyPronunciationLexicon(text, lexicon);
     const preferred = options.ttsProvider || settings.ttsProvider || 'auto';
     const voiceOverride = options.ttsVoice || settings.ttsVoice || null;
-    const candidates = this.buildTTSCandidates(preferred, voiceOverride);
+    const candidates = this.buildTTSCandidates(preferred, voiceOverride, {
+      ttsBeats: Array.isArray(options.ttsBeats) ? options.ttsBeats : null,
+      pronunciationLexicon: lexicon
+    });
 
     if (!candidates.length) {
       const generatedPath = await this.simulateTTSGeneration(spokenText, outputPath);
@@ -437,13 +450,79 @@ class AIVideoGenerator {
     return outputPath;
   }
 
-  async generateGeminiTTS(text, outputPath, voiceOverride = null) {
+  async generateGeminiTTS(text, outputPath, voiceOverride = null, ttsOptions = {}) {
     const model = process.env.GEMINI_TTS_MODEL || 'gemini-3.8-flash-tts';
-    const voiceName = voiceOverride || process.env.GEMINI_TTS_VOICE || 'Kore';
+    const voiceName = voiceOverride || process.env.GEMINI_TTS_VOICE || 'Puck';
+    const rawBeats = Array.isArray(ttsOptions.ttsBeats) && ttsOptions.ttsBeats.length ? ttsOptions.ttsBeats : null;
+    const lexicon = ttsOptions.pronunciationLexicon || '';
+    const encodeAudioBuffer = async (base64Data) => {
+      const buf = Buffer.from(base64Data, 'base64');
+      await fs.mkdir(path.dirname(outputPath), { recursive: true });
+      const isWav = buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WAVE';
+      if (isWav) {
+        const wavPath = outputPath + '.wav';
+        await fs.writeFile(wavPath, buf);
+        await runFFmpeg(['-y', '-i', wavPath, '-c:a', 'libmp3lame', '-b:a', '192k', outputPath]);
+        await fs.unlink(wavPath).catch(() => {});
+      } else {
+        const pcmPath = outputPath + '.pcm';
+        await fs.writeFile(pcmPath, buf);
+        await runFFmpeg(['-y', '-f', 's16le', '-ar', '24000', '-ac', '1', '-i', pcmPath, '-c:a', 'libmp3lame', '-b:a', '192k', outputPath]);
+        await fs.unlink(pcmPath).catch(() => {});
+      }
+      return outputPath;
+    };
 
+    // Prefer Gemini 3.8 Interactions API (single-speaker array format) with per-beat speech_metadata.style + inline vocal tags
+    if (this.gemini?.interactions?.create) {
+      try {
+        const contentItems = rawBeats
+          ? rawBeats
+            .filter(b => b && String(b.text || '').trim())
+            .map(b => ({
+              type: 'text',
+              text: applyPronunciationLexicon(String(b.text).trim(), lexicon),
+              annotations: [{
+                type: 'speech_metadata',
+                style: String(b.style || 'warm and engaging storytelling').trim()
+              }]
+            }))
+          : [{
+            type: 'text',
+            text: String(text || '').trim(),
+            annotations: [{
+              type: 'speech_metadata',
+              style: 'passionate, expressive, conversational human storytelling with natural emotion and excitement'
+            }]
+          }];
+
+        if (contentItems.length) {
+          const interaction = await this.gemini.interactions.create({
+            model,
+            input: [{ type: 'user_input', content: contentItems }],
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [
+                { voice: voiceName }
+              ]
+            }
+          });
+          const audioData = interaction?.output_audio?.data;
+          if (audioData) {
+            await encodeAudioBuffer(audioData);
+            this.logger.info(`Gemini TTS expressive generation complete (${model}, ${contentItems.length} turn(s))`);
+            return outputPath;
+          }
+        }
+      } catch (err) {
+        this.logger.warn(`Gemini Interactions TTS unavailable, falling back to generateContent: ${String(err?.message || err).slice(0, 140)}`);
+      }
+    }
+
+    const fallbackText = stripVocalTags(text);
     const response = await this.gemini.models.generateContent({
       model,
-      contents: [{ parts: [{ text }] }],
+      contents: [{ parts: [{ text: fallbackText }] }],
       config: {
         responseModalities: ['AUDIO'],
         speechConfig: {
@@ -459,12 +538,7 @@ class AIVideoGenerator {
       throw new Error('Gemini TTS returned no audio data');
     }
 
-    // Gemini returns raw PCM (24kHz, mono, 16-bit); encode to the requested container via FFmpeg
-    const pcmPath = outputPath + '.pcm';
-    await fs.writeFile(pcmPath, Buffer.from(audioData, 'base64'));
-    await runFFmpeg(['-y', '-f', 's16le', '-ar', '24000', '-ac', '1', '-i', pcmPath, outputPath]);
-    await fs.unlink(pcmPath).catch(() => {});
-
+    await encodeAudioBuffer(audioData);
     this.logger.info('Gemini TTS generation complete');
     return outputPath;
   }
@@ -881,56 +955,157 @@ class AIVideoGenerator {
     return outputPath;
   }
 
+  resolveVideoFrame(aspectRatio = '16:9') {
+    return resolveVideoFrame(aspectRatio);
+  }
+
   async generateSlideshowVideo(script, visualAssets, audioPath, outputPath, options = {}) {
-    this.logger.info('Creating slideshow video...');
+    this.logger.info('Creating dynamic slideshow video...');
 
     if (!(await checkFFmpeg())) {
       throw new Error(ffmpegInstallHint());
     }
 
+    const frame = this.resolveVideoFrame(options.aspectRatio);
     const { chromium } = require('playwright');
     const browser = await chromium.launch();
     const slidesDir = path.join(path.dirname(outputPath), 'slides');
 
     try {
       const page = await browser.newPage();
-      await page.setViewportSize({ width: 1920, height: 1080 });
+      await page.setViewportSize({ width: frame.width, height: frame.height });
 
-      // Create HTML for slideshow (only real image files can be embedded)
+      // Load unique real image files once into data URLs
       const imageAssets = await this.filterImageAssets(visualAssets);
-      const cleanVisualSlides = imageAssets.length > 0 && options.burnCaptions !== false;
-      await page.setContent(this.createSlideshowHTML(script, imageAssets, { cleanVisualSlides }));
+      const studioSettings = await this.getStudioMediaSettings().catch(() => ({ stored: {} }));
+      const stored = studioSettings.stored || {};
+      const duration = await this.resolveSlideshowDuration(script, audioPath);
+      const isShort = frame.aspectRatio === '9:16';
 
-      // Freeze CSS transitions/animations so each still is captured fully rendered
-      await page.addStyleTag({ content: '* { transition: none !important; animation: none !important; }' });
-      await page.waitForTimeout(1000); // Wait for assets to load
+      // Build dynamic beat-synced shot timeline matched to top viral YouTube pacing:
+      //   - Shorts (9:16): snappy 1.2s–2.8s shots (inspired by Flimzy 0.97s & Anime Katha 1.38s)
+      //   - Long (16:9): crisp 2.0s–4.2s shots (inspired by Loginion 2.00s–2.11s)
+      const clipDurationMode = options.clipDurationMode || stored.video_clip_duration_mode || 'dynamic';
+      const defaultMin = isShort ? 1.2 : 1.8;
+      const defaultMax = isShort ? 2.8 : 4.2;
+      const minSeconds = Math.min(defaultMax, Number(options.minShotSeconds || stored.video_min_shot_seconds) || defaultMin);
+      const maxSeconds = Math.min(defaultMax, Number(options.maxShotSeconds || stored.video_max_shot_seconds) || defaultMax);
+      const fixedClipDuration = Number(stored.video_clip_duration) || 0;
+      const rawTimeline = Array.isArray(options.shotTimeline) && options.shotTimeline.length
+        ? options.shotTimeline
+        : buildShotTimeline(script, duration, { isShort, clipDurationMode, minSeconds, maxSeconds, fixedClipDuration });
+      const shotTimeline = ensureMinimumShots(rawTimeline, duration, maxSeconds);
 
-      // Capture ONE still per slide instead of screenshotting at 30fps —
-      // FFmpeg turns the stills into a Ken Burns motion video with crossfades.
-      const slideCount = await page.evaluate(() => document.querySelectorAll('.slide').length);
-      await fs.mkdir(slidesDir, { recursive: true });
-
-      const stills = [];
-      for (let i = 0; i < slideCount; i++) {
-        await page.evaluate((index) => {
-          document.querySelectorAll('.slide').forEach((slide, s) => {
-            slide.classList.toggle('active', s === index);
+      // Assign each shot a visual + clean overlay metadata (hook banner on shot 0, character pill on new character)
+      const slideDataUrls = [];
+      const slideMeta = [];
+      let prevChar = '';
+      let prevState = '';
+      const stateTagLabel = (st) => {
+        const s = String(st || '').toLowerCase();
+        if (s === 'weak') return 'WEAK / EARLY';
+        if (s === 'injured') return 'INJURED';
+        if (s === 'training') return 'TRAINING';
+        if (s === 'transformed') return 'AWAKENED';
+        if (s === 'peak_form') return 'PEAK FORM';
+        return '';
+      };
+      if (imageAssets.length > 0) {
+        for (let i = 0; i < shotTimeline.length; i++) {
+          const shot = shotTimeline[i];
+          const explicitIdx = Number(shot.assetIndex);
+          const idx = Number.isInteger(explicitIdx) && explicitIdx >= 0 && explicitIdx < imageAssets.length
+            ? explicitIdx
+            : (i % imageAssets.length);
+          slideDataUrls.push(imageAssets[idx]);
+          const charName = String(shot.character || '').trim();
+          const charState = String(shot.characterState || 'neutral').toLowerCase();
+          const showCharTag = Boolean(charName && i > 0 && (charName.toLowerCase() !== prevChar.toLowerCase() || (charState !== prevState && ['weak', 'injured', 'transformed', 'peak_form'].includes(charState))));
+          const stateBadge = stateTagLabel(charState);
+          if (charName) prevChar = charName;
+          prevState = charState;
+          const composedTag = showCharTag
+            ? `${charName.toUpperCase().slice(0, 18)}${stateBadge ? ` · ${stateBadge}` : ''}`
+            : '';
+          slideMeta.push({
+            poolIdx: idx,
+            isHookSlide: i === 0,
+            hookBadge: i === 0 ? String(shot.series || script.metadata?.strategy?.topic || '').split(':')[0].trim().slice(0, 24) : '',
+            hookHeadline: i === 0 ? String(script.title || '').split(':')[0].trim().slice(0, 34) : '',
+            charTag: composedTag,
+            characterState: charState,
+            seriesTag: String(shot.series || '').trim().toUpperCase().slice(0, 26)
           });
-        }, i);
-
-        const stillPath = path.join(slidesDir, `slide_${String(i).padStart(3, '0')}.png`);
-        await page.screenshot({ path: stillPath });
-        stills.push(stillPath);
+        }
       }
 
+      const cleanVisualSlides = slideDataUrls.length > 0 && options.burnCaptions !== false;
+      await page.setContent(this.createSlideshowHTML(script, cleanVisualSlides ? slideDataUrls : imageAssets, {
+        cleanVisualSlides,
+        width: frame.width,
+        height: frame.height,
+        slideMeta
+      }));
+
+      // Freeze CSS transitions/animations so each still is captured cleanly
+      await page.addStyleTag({ content: '* { transition: none !important; animation: none !important; }' });
+      await page.waitForTimeout(800);
+
+      // Cache screenshots by (poolIdx + overlay signature) so hook/character tags appear cleanly AND rendering stays fast!
+      await fs.mkdir(slidesDir, { recursive: true });
+      const uniqueAssetCount = await page.evaluate(() => document.querySelectorAll('.slide').length);
+      const stills = [];
+      if (cleanVisualSlides && imageAssets.length > 0 && uniqueAssetCount === shotTimeline.length) {
+        const renderedCache = new Map();
+        for (let i = 0; i < shotTimeline.length; i++) {
+          const meta = slideMeta[i] || {};
+          const cacheKey = `${meta.poolIdx}|${meta.isHookSlide ? 'H' : ''}|${meta.charTag || ''}|${meta.characterState || ''}`;
+          if (renderedCache.has(cacheKey)) {
+            stills.push(renderedCache.get(cacheKey));
+            continue;
+          }
+          await page.evaluate((index) => {
+            document.querySelectorAll('.slide').forEach((slide, s) => {
+              slide.classList.toggle('active', s === index);
+            });
+          }, i);
+          const stillPath = path.join(slidesDir, `slide_${String(i).padStart(3, '0')}.png`);
+          await page.screenshot({ path: stillPath });
+          renderedCache.set(cacheKey, stillPath);
+          stills.push(stillPath);
+        }
+      } else {
+        for (let i = 0; i < uniqueAssetCount; i++) {
+          await page.evaluate((index) => {
+            document.querySelectorAll('.slide').forEach((slide, s) => {
+              slide.classList.toggle('active', s === index);
+            });
+          }, i);
+          const stillPath = path.join(slidesDir, `slide_${String(i).padStart(3, '0')}.png`);
+          await page.screenshot({ path: stillPath });
+          stills.push(stillPath);
+        }
+      }
+
+      const shotDurations = stills.length === shotTimeline.length ? shotTimeline.map(s => s.duration) : null;
+      const shotHighlights = stills.length === shotTimeline.length ? shotTimeline.map(s => Boolean(s.isHighlight || s.mood === 'action')) : null;
+
       const videoPath = outputPath.replace('.mp4', '_visual.mp4');
-      const duration = await this.resolveSlideshowDuration(script, audioPath);
       await this.renderSlidesToVideo(stills, duration, videoPath, {
-        motionEffect: options.motionEffect || process.env.VIDEO_MOTION_EFFECT || 'kenburns'
+        motionEffect: options.motionEffect || process.env.VIDEO_MOTION_EFFECT || 'kenburns',
+        shotDurations,
+        shotHighlights,
+        width: frame.width,
+        height: frame.height,
+        isShort
       });
 
-      // Add audio (plus optional auto-ducked background music & burned captions)
-      await this.addAudioToVideo(videoPath, audioPath, outputPath, options);
+      // Add audio + mood-adaptive auto-ducked BGM + synthesized viral SFX + burned floating captions
+      await this.addAudioToVideo(videoPath, audioPath, outputPath, {
+        ...options,
+        shotTimeline,
+        totalDuration: duration
+      });
 
       return outputPath;
     } finally {
@@ -957,17 +1132,17 @@ class AIVideoGenerator {
     const mode = variant % 4;
     let zoompan;
     if (mode === 0) {
-      // Smooth dynamic zoom in toward upper-center face region
-      zoompan = `zoompan=z='1.0+0.20*(on/${safeFrames})':x='iw/2-(iw/zoom/2)':y='${faceSafeY}':d=${safeFrames}:s=${width}x${height}:fps=30`;
+      // Smooth dynamic zoom in toward upper-center face region (keeps corner tags inside safe margin)
+      zoompan = `zoompan=z='1.0+0.12*(on/${safeFrames})':x='iw/2-(iw/zoom/2)':y='${faceSafeY}':d=${safeFrames}:s=${width}x${height}:fps=30`;
     } else if (mode === 1) {
       // Smooth zoom out revealing full scene while keeping face safe
-      zoompan = `zoompan=z='1.20-0.20*(on/${safeFrames})':x='iw/2-(iw/zoom/2)':y='${faceSafeY}':d=${safeFrames}:s=${width}x${height}:fps=30`;
+      zoompan = `zoompan=z='1.12-0.12*(on/${safeFrames})':x='iw/2-(iw/zoom/2)':y='${faceSafeY}':d=${safeFrames}:s=${width}x${height}:fps=30`;
     } else if (mode === 2) {
-      // Horizontal pan across character scene
-      zoompan = `zoompan=z='1.14':x='(iw-iw/zoom)*(on/${safeFrames})':y='${faceSafeY}':d=${safeFrames}:s=${width}x${height}:fps=30`;
+      // Subtle horizontal pan across character scene
+      zoompan = `zoompan=z='1.08':x='(iw-iw/zoom)*(on/${safeFrames})':y='${faceSafeY}':d=${safeFrames}:s=${width}x${height}:fps=30`;
     } else {
       // Subtle vertical reveal starting from face/top down
-      zoompan = `zoompan=z='1.14':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*0.45*(on/${safeFrames})':d=${safeFrames}:s=${width}x${height}:fps=30`;
+      zoompan = `zoompan=z='1.08':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*0.40*(on/${safeFrames})':d=${safeFrames}:s=${width}x${height}:fps=30`;
     }
     return `[${inputIndex}:v]scale=${scaleW}:${scaleH}:force_original_aspect_ratio=increase,crop=${scaleW}:${scaleH},${zoompan},setpts=PTS-STARTPTS,setsar=1,format=yuv420p[s${inputIndex}]`;
   }
@@ -977,28 +1152,79 @@ class AIVideoGenerator {
       throw new Error('No slides to render');
     }
 
-    const fade = 0.5;
-    const overlapDuration = fade * Math.max(0, stills.length - 1);
-    const perSlide = Math.max(2, (totalDuration + overlapDuration) / stills.length);
+    const fade = options.isShort ? 0.18 : 0.26;
     const motionEffect = String(options.motionEffect || process.env.VIDEO_MOTION_EFFECT || 'kenburns').toLowerCase();
     const useKenBurns = motionEffect !== 'static';
+    const requestedDurations = Array.isArray(options.shotDurations) ? options.shotDurations.map(Number) : null;
+    const useShots = Boolean(
+      requestedDurations &&
+      requestedDurations.length === stills.length &&
+      requestedDurations.every(duration => Number.isFinite(duration) && duration > 0)
+    );
+    const highlights = Array.isArray(options.shotHighlights) ? options.shotHighlights : [];
 
-    let width = 1920;
-    let height = 1080;
+    // Render long timelines in bounded chunks so Android/Termux RAM never overflows.
+    const maxShots = Number(options.maxShotsPerRender) || 24;
+    if (useShots && maxShots > 0 && stills.length > maxShots) {
+      const parts = [];
+      for (let start = 0; start < stills.length; start += maxShots) {
+        const partStills = stills.slice(start, start + maxShots);
+        const partDurations = requestedDurations.slice(start, start + maxShots);
+        const partHighlights = highlights.slice(start, start + maxShots);
+        const partPath = videoPath.replace(/\.mp4$/i, `_part_${parts.length}.mp4`);
+        await this.renderSlidesToVideo(partStills, partDurations.reduce((sum, value) => sum + value, 0), partPath, {
+          ...options,
+          shotDurations: partDurations,
+          shotHighlights: partHighlights,
+          maxShotsPerRender: 0
+        });
+        parts.push(partPath);
+      }
+      const listPath = videoPath.replace(/\.mp4$/i, '_concat.txt');
+      await fs.writeFile(listPath, parts.map(part => `file '${part.replace(/'/g, "'\\''")}'`).join('\n'));
+      await runFFmpeg(['-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-c', 'copy', videoPath]);
+      await fs.unlink(listPath).catch(() => {});
+      await Promise.all(parts.map(part => fs.unlink(part).catch(() => {})));
+      return videoPath;
+    }
+
+    let slotDurations;
+    let inputDurations;
+    let offsets;
+    if (useShots) {
+      slotDurations = requestedDurations;
+      inputDurations = requestedDurations.map((duration, index) =>
+        duration + (index < requestedDurations.length - 1 ? fade : 0));
+      offsets = [];
+      let cursor = 0;
+      for (const duration of slotDurations) {
+        offsets.push(cursor);
+        cursor += duration;
+      }
+    } else {
+      const overlapDuration = fade * Math.max(0, stills.length - 1);
+      const perSlide = Math.max(2, (Number(totalDuration) + overlapDuration) / stills.length);
+      slotDurations = Array(stills.length).fill(perSlide);
+      inputDurations = Array(stills.length).fill(perSlide);
+      offsets = Array.from({ length: stills.length }, (_, index) => index * (perSlide - fade));
+    }
+
+    let width = Number(options.width) || 1920;
+    let height = Number(options.height) || 1080;
     try {
       const meta = await sharp(stills[0]).metadata();
       if (meta.width && meta.height) {
         width = meta.width % 2 === 0 ? meta.width : meta.width - 1;
         height = meta.height % 2 === 0 ? meta.height : meta.height - 1;
       }
-    } catch (_error) { /* keep 1920x1080 default */ }
+    } catch (_error) { /* keep requested defaults */ }
 
     const args = ['-y'];
     const filters = [];
 
     if (useKenBurns) {
-      const frames = Math.max(30, Math.round(perSlide * 30));
       for (let i = 0; i < stills.length; i++) {
+        const frames = Math.max(30, Math.round(inputDurations[i] * 30));
         args.push('-i', stills[i]);
         filters.push(this.buildKenBurnsFilter(i, frames, width, height, i));
       }
@@ -1018,9 +1244,8 @@ class AIVideoGenerator {
       const transitions = ['fade', 'smoothleft', 'dissolve', 'smoothright'];
       for (let i = 1; i < stills.length; i++) {
         const out = `[v${i}]`;
-        const offset = (i * (perSlide - fade)).toFixed(2);
-        const transition = transitions[(i - 1) % transitions.length];
-        filters.push(`${prev}[s${i}]xfade=transition=${transition}:duration=${fade}:offset=${offset}${out}`);
+        const transition = highlights[i] ? 'fadewhite' : transitions[(i - 1) % transitions.length];
+        filters.push(`${prev}[s${i}]xfade=transition=${transition}:duration=${fade}:offset=${offsets[i].toFixed(2)}${out}`);
         prev = out;
       }
       filters.push(`${prev}format=yuv420p[vfinal]`);
@@ -1036,8 +1261,8 @@ class AIVideoGenerator {
       return videoPath;
     }
 
-    for (const still of stills) {
-      args.push('-loop', '1', '-t', perSlide.toFixed(2), '-framerate', '30', '-i', still);
+    for (let i = 0; i < stills.length; i++) {
+      args.push('-loop', '1', '-t', inputDurations[i].toFixed(2), '-framerate', '30', '-i', stills[i]);
     }
 
     if (stills.length === 1) {
@@ -1046,12 +1271,10 @@ class AIVideoGenerator {
       return videoPath;
     }
 
-    // Chain crossfades: transition k starts fade seconds before slide k ends
     let prev = '[0:v]';
     for (let i = 1; i < stills.length; i++) {
       const out = `[v${i}]`;
-      const offset = (i * (perSlide - fade)).toFixed(2);
-      filters.push(`${prev}[${i}:v]xfade=transition=fade:duration=${fade}:offset=${offset}${out}`);
+      filters.push(`${prev}[${i}:v]xfade=transition=fade:duration=${fade}:offset=${offsets[i].toFixed(2)}${out}`);
       prev = out;
     }
     filters.push(`${prev}format=yuv420p[vfinal]`);
@@ -1098,13 +1321,36 @@ class AIVideoGenerator {
   }
 
   createSlideshowHTML(script, visualAssets, options = {}) {
+    const width = Number(options.width) || 1920;
+    const height = Number(options.height) || 1080;
+    const isVertical = height >= width;
+    const slideMeta = Array.isArray(options.slideMeta) ? options.slideMeta : [];
+    const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     if (options.cleanVisualSlides && Array.isArray(visualAssets) && visualAssets.length > 0) {
-      const cleanSlides = visualAssets.map((src, index) => `
-    <div class="slide${index === 0 ? ' active' : ''}">
+      const cleanSlides = visualAssets.map((src, index) => {
+        const meta = slideMeta[index] || {};
+        const hookOverlay = meta.isHookSlide && (meta.hookHeadline || meta.hookBadge)
+          ? `<div class="hook-overlay">
+              ${meta.hookBadge ? `<div class="hook-badge">${esc(meta.hookBadge)}</div>` : ''}
+              ${meta.hookHeadline ? `<div class="hook-title">${esc(meta.hookHeadline)}</div>` : ''}
+            </div>`
+          : '';
+        const charOverlay = !meta.isHookSlide && meta.charTag
+          ? `<div class="char-tag">${esc(meta.charTag)}</div>`
+          : '';
+        const stateClass = ['weak', 'injured', 'training', 'transformed', 'peak_form'].includes(meta.characterState)
+          ? ` state-${meta.characterState}`
+          : '';
+        return `
+    <div class="slide${index === 0 ? ' active' : ''}${stateClass}">
         <img class="background-blur" src="${src}" />
         <div class="backdrop-scrim"></div>
         <img class="background-image clean-foreground" src="${src}" />
-    </div>`).join('');
+        <div class="cinema-vignette"></div>
+        ${hookOverlay}
+        ${charOverlay}
+    </div>`;
+      }).join('');
 
       return `
 <!DOCTYPE html>
@@ -1114,10 +1360,11 @@ class AIVideoGenerator {
         body {
             margin: 0;
             padding: 0;
-            width: 1920px;
-            height: 1080px;
-            background: #0a0b10;
+            width: ${width}px;
+            height: ${height}px;
+            background: #07080d;
             overflow: hidden;
+            font-family: Arial, 'Liberation Sans', sans-serif;
         }
         .slide {
             position: absolute;
@@ -1128,33 +1375,109 @@ class AIVideoGenerator {
             justify-content: center;
             opacity: 0;
         }
-        .slide.active {
-            opacity: 1;
-        }
+        .slide.active { opacity: 1; }
         .background-blur {
             position: absolute;
-            inset: -40px;
-            width: calc(100% + 80px);
-            height: calc(100% + 80px);
+            inset: -50px;
+            width: calc(100% + 100px);
+            height: calc(100% + 100px);
             object-fit: cover;
-            filter: blur(28px) brightness(0.45) saturate(1.15);
+            filter: blur(26px) brightness(0.48) saturate(1.35);
             z-index: 0;
         }
         .backdrop-scrim {
             position: absolute;
             inset: 0;
-            background: radial-gradient(circle at center, rgba(0,0,0,0.08) 0%, rgba(0,0,0,0.55) 100%);
+            background: radial-gradient(circle at center, rgba(0,0,0,0.02) 0%, rgba(0,0,0,0.48) 100%);
             z-index: 1;
         }
         .background-image.clean-foreground {
             position: relative;
             z-index: 2;
+            width: ${isVertical ? '100%' : 'auto'};
+            height: ${isVertical ? 'auto' : '100%'};
             max-width: 100%;
-            max-height: 100%;
-            width: auto;
-            height: 100%;
+            max-height: ${isVertical ? '88%' : '100%'};
             object-fit: contain;
-            box-shadow: 0 24px 80px rgba(0,0,0,0.75);
+            filter: contrast(1.09) saturate(1.18);
+            box-shadow: 0 28px 90px rgba(0,0,0,0.82);
+            border: ${isVertical ? '0' : '2px solid rgba(255,255,255,0.12)'};
+            border-radius: ${isVertical ? '0' : '6px'};
+        }
+        .cinema-vignette {
+            position: absolute;
+            inset: 0;
+            z-index: 3;
+            background:
+              linear-gradient(180deg, rgba(0,0,0,0.38) 0%, rgba(0,0,0,0) 20%, rgba(0,0,0,0) 72%, rgba(0,0,0,0.62) 100%);
+            pointer-events: none;
+        }
+        /* State-based cinematic grading: bleak/cold for weak & injured vs neon aura glow for peak/transformed */
+        .slide.state-weak .background-image.clean-foreground,
+        .slide.state-injured .background-image.clean-foreground {
+            filter: grayscale(0.38) contrast(1.06) brightness(0.86) saturate(0.62);
+            box-shadow: 0 28px 90px rgba(0,0,0,0.92);
+        }
+        .slide.state-weak .cinema-vignette {
+            background: radial-gradient(circle at center, rgba(15,23,42,0.06) 28%, rgba(5,8,18,0.72) 100%);
+        }
+        .slide.state-injured .cinema-vignette {
+            background: radial-gradient(circle at center, rgba(127,29,29,0.06) 30%, rgba(20,5,10,0.76) 100%);
+        }
+        .slide.state-transformed .background-image.clean-foreground,
+        .slide.state-peak_form .background-image.clean-foreground {
+            filter: contrast(1.18) saturate(1.36) brightness(1.05);
+            box-shadow: 0 0 65px rgba(139,92,246,0.52), 0 28px 90px rgba(0,0,0,0.82);
+        }
+        .slide.state-transformed .cinema-vignette,
+        .slide.state-peak_form .cinema-vignette {
+            background: radial-gradient(circle at center, rgba(168,85,247,0.04) 36%, rgba(8,4,18,0.62) 100%);
+        }
+        .hook-overlay {
+            position: absolute;
+            top: ${isVertical ? '150px' : '54px'};
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 4;
+            text-align: center;
+            width: 88%;
+        }
+        .hook-badge {
+            display: inline-block;
+            background: #dc2626;
+            color: #fff;
+            font-weight: 900;
+            font-size: ${isVertical ? '30px' : '24px'};
+            letter-spacing: 2px;
+            text-transform: uppercase;
+            padding: ${isVertical ? '10px 28px' : '8px 22px'};
+            border-radius: 999px;
+            box-shadow: 0 8px 28px rgba(220,38,38,0.55);
+            margin-bottom: 14px;
+        }
+        .hook-title {
+            color: #fde047;
+            font-weight: 900;
+            font-size: ${isVertical ? '58px' : '48px'};
+            line-height: 1.08;
+            text-transform: uppercase;
+            -webkit-text-stroke: 3px #000;
+            text-shadow: 0 8px 24px rgba(0,0,0,0.92);
+        }
+        .char-tag {
+            position: absolute;
+            top: ${isVertical ? '195px' : '72px'};
+            left: ${isVertical ? '96px' : '96px'};
+            z-index: 4;
+            background: rgba(10,12,20,0.82);
+            color: #fde047;
+            border-left: 6px solid #ef4444;
+            font-size: ${isVertical ? '30px' : '24px'};
+            font-weight: 900;
+            letter-spacing: 1.5px;
+            padding: ${isVertical ? '10px 22px' : '8px 18px'};
+            border-radius: 4px 10px 10px 4px;
+            box-shadow: 0 10px 26px rgba(0,0,0,0.65);
         }
     </style>
 </head>
@@ -1408,6 +1731,19 @@ class AIVideoGenerator {
     if (candidate && await this.isUsableAudioFile(candidate)) {
       return candidate;
     }
+    // Synthesize a zero-cost mood-adaptive background music bed when no custom track is set
+    if (Array.isArray(options.shotTimeline) && options.shotTimeline.length > 0 && !options.disableAutoBgm) {
+      try {
+        const autoPath = path.join(path.dirname(options.outputPath || path.join(__dirname, '..', 'data', 'audio', 'tmp.mp3')), `_auto_bgm_${Date.now()}.mp3`);
+        await generateSceneMoodTrack(options.shotTimeline, autoPath);
+        if (await this.isUsableAudioFile(autoPath)) {
+          this.logger.info('Generated mood-adaptive background music bed automatically');
+          return autoPath;
+        }
+      } catch (err) {
+        this.logger.warn(`Auto mood BGM generation skipped: ${err.message}`);
+      }
+    }
     return null;
   }
 
@@ -1432,27 +1768,61 @@ class AIVideoGenerator {
 
     const studioSettings = await this.getStudioMediaSettings();
     const videoInput = options.loopVideo ? ['-stream_loop', '-1', '-i', videoPath] : ['-i', videoPath];
-    const bgmPath = options.disableBgm ? null : await this.resolveBgmTrack(options, studioSettings);
+    const bgmPath = options.disableBgm ? null : await this.resolveBgmTrack({ ...options, outputPath }, studioSettings);
+    let sfxPath = null;
+    if (!options.disableSfx && Array.isArray(options.shotTimeline) && options.shotTimeline.length > 0) {
+      try {
+        const candidateSfx = path.join(path.dirname(outputPath), `_auto_sfx_${Date.now()}.mp3`);
+        await generateTimelineSFXTrack(options.shotTimeline, options.totalDuration || 0, candidateSfx);
+        if (await this.isUsableAudioFile(candidateSfx)) {
+          sfxPath = candidateSfx;
+          this.logger.info('Generated timeline SFX track (impacts, whooshes, risers)');
+        }
+      } catch (err) {
+        this.logger.warn(`Auto SFX generation skipped: ${err.message}`);
+      }
+    }
     const captionsPath = options.burnCaptions && options.captionsPath ? options.captionsPath : null;
     const bgmVolume = Math.min(0.6, Math.max(0.02, Number(options.bgmVolume ?? studioSettings.bgmVolume ?? 0.16)));
     const useLoudnorm = isLoudnormEnabled(studioSettings.stored, options);
     const loudnormFilter = buildLoudnormFilter(options);
 
-    if (bgmPath || captionsPath || useLoudnorm) {
+    if (bgmPath || sfxPath || captionsPath || useLoudnorm) {
       const args = ['-y', ...videoInput, '-i', audioPath];
       const filterParts = [];
       let videoMap = '0:v:0';
       let audioMap = '1:a:0';
+      let nextInput = 2;
 
-      if (bgmPath) {
-        args.push('-stream_loop', '-1', '-i', bgmPath);
-        // Sidechain-duck background music cleanly under narration, then master to -14 LUFS
-        const postMix = useLoudnorm ? loudnormFilter : 'alimiter=limit=0.95';
+      const postMix = useLoudnorm ? loudnormFilter : 'alimiter=limit=0.95';
+      if (bgmPath && sfxPath) {
+        const bgmIdx = nextInput++;
+        const sfxIdx = nextInput++;
+        args.push('-stream_loop', '-1', '-i', bgmPath, '-i', sfxPath);
         filterParts.push(
           `[1:a]asplit=2[voice][sc]`,
-          `[2:a]volume=${bgmVolume.toFixed(2)}[music]`,
+          `[${bgmIdx}:a]volume=${bgmVolume.toFixed(2)}[music]`,
+          `[music][sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350[ducked]`,
+          `[${sfxIdx}:a]volume=0.55[sfx]`,
+          `[voice][ducked][sfx]amix=inputs=3:duration=first:dropout_transition=2:normalize=0,${postMix}[aout]`
+        );
+        audioMap = '[aout]';
+      } else if (bgmPath) {
+        const bgmIdx = nextInput++;
+        args.push('-stream_loop', '-1', '-i', bgmPath);
+        filterParts.push(
+          `[1:a]asplit=2[voice][sc]`,
+          `[${bgmIdx}:a]volume=${bgmVolume.toFixed(2)}[music]`,
           `[music][sc]sidechaincompress=threshold=0.03:ratio=6:attack=25:release=350[ducked]`,
           `[voice][ducked]amix=inputs=2:duration=first:dropout_transition=2,${postMix}[aout]`
+        );
+        audioMap = '[aout]';
+      } else if (sfxPath) {
+        const sfxIdx = nextInput++;
+        args.push('-i', sfxPath);
+        filterParts.push(
+          `[${sfxIdx}:a]volume=0.55[sfx]`,
+          `[1:a][sfx]amix=inputs=2:duration=first:normalize=0,${postMix}[aout]`
         );
         audioMap = '[aout]';
       } else if (useLoudnorm) {

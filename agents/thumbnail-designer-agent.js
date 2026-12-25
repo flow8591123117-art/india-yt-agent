@@ -4,11 +4,306 @@ const fs = require('fs').promises;
 const { Logger } = require('../utils/logger');
 
 class ThumbnailDesignerAgent {
-  constructor(db, credentials) {
+  constructor(db, credentials, options = {}) {
     this.db = db;
     this.credentials = credentials;
     this.logger = new Logger('ThumbnailDesigner');
     this.templatesPath = path.join(__dirname, '..', 'data', 'thumbnail-templates');
+    this.stockBRoll = options.stockBRoll || null;
+  }
+
+  escapeXml(text = '') {
+    return String(text || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
+  }
+
+  getStockBRoll() {
+    if (!this.stockBRoll) {
+      const { StockBRollService } = require('../utils/stock-broll-service');
+      this.stockBRoll = new StockBRollService(this.credentials || {}, { logger: this.logger });
+    }
+    return this.stockBRoll;
+  }
+
+  async resolveCharacterVisualsForScript(script = {}) {
+    const broll = this.getStockBRoll();
+    const stripFillerPrefix = s => String(s || '')
+      .replace(/^\s*(everything you need to know about|the complete guide to|complete guide to|ultimate guide to|why you need to know about|all about|let'?s talk about)\s+/i, '')
+      .trim();
+    const titleStr = stripFillerPrefix(script?.title || '');
+    const topicStr = stripFillerPrefix(script?.metadata?.strategy?.topic || '');
+    // Parse title & topic SEPARATELY so "X vs Y" never concatenates into "X vs Y X"!
+    const parsedTitle = broll.extractEntitiesFromTopic(titleStr);
+    const parsedTopic = broll.extractEntitiesFromTopic(topicStr);
+    const parsed = (parsedTitle.isVs && parsedTitle.sides.length >= 2)
+      ? parsedTitle
+      : (parsedTopic.isVs && parsedTopic.sides.length >= 2)
+        ? parsedTopic
+        : (parsedTitle.allTerms.length ? parsedTitle : parsedTopic);
+
+    const beatChars = [];
+    const beatSeries = [];
+    for (const b of script?.beats || []) {
+      if (b?.character && !beatChars.includes(b.character)) beatChars.push(b.character);
+      if (b?.series && !beatSeries.includes(b.series)) beatSeries.push(b.series);
+    }
+
+    const visuals = [];
+    const seenPaths = new Set();
+    const pushSaved = (saved, meta = {}) => {
+      if (!saved?.localPath || seenPaths.has(saved.localPath)) return;
+      seenPaths.add(saved.localPath);
+      visuals.push({
+        path: saved.localPath,
+        label: meta.label || saved.characterName || saved.seriesName || saved.creator || '',
+        role: meta.role || saved.role || 'character'
+      });
+    };
+
+    // For VS topics, prefer exact beat character names or clean VS sides (max 2 unique characters)
+    const rawTargets = parsed.isVs && parsed.sides.length >= 2
+      ? parsed.sides.slice(0, 2)
+      : (beatChars.length ? beatChars.slice(0, 2) : parsed.allTerms.slice(0, 2));
+    const targets = rawTargets.map(t => String(t || '').trim().split(/\s+/).slice(0, 3).join(' ')).filter(Boolean);
+
+    // Always infer series hints from script beats AND topic sides (e.g. "Solo Leveling vs Bleach")
+    // so short names like "Ichigo" resolve to Ichigo Kurosaki (Bleach) — NEVER Darling in the FranXX!
+    const topicSides = parsedTopic.sides || [];
+    const topicSeriesHints = parsedTopic.allTerms.filter(t =>
+      !rawTargets.some(r => broll.normalizeMatchText(r) === broll.normalizeMatchText(t))
+    );
+    const beatSeriesFor = (term, idx) => {
+      const tNorm = broll.normalizeMatchText(term);
+      const exactBeat = (script?.beats || []).find(b =>
+        b?.character && (broll.normalizeMatchText(b.character) === tNorm || broll.normalizeMatchText(b.character).includes(tNorm) || tNorm.includes(broll.normalizeMatchText(b.character))) && b.series
+      );
+      if (exactBeat?.series) return exactBeat.series;
+      if (beatSeries[idx]) return beatSeries[idx];
+      if (topicSeriesHints[idx]) return topicSeriesHints[idx];
+      if (topicSides.length >= 2) {
+        const topicLower = String(script?.metadata?.strategy?.topic || '').toLowerCase();
+        if (tNorm.includes('ichigo') && topicLower.includes('bleach')) return 'Bleach';
+        if ((tNorm.includes('jin') || tNorm.includes('woo')) && topicLower.includes('solo leveling')) return 'Solo Leveling';
+      }
+      return '';
+    };
+
+    for (let i = 0; i < targets.length; i++) {
+      const term = targets[i];
+      const hintSeries = beatSeriesFor(term, i);
+      const fullBeatName = (script?.beats || []).find(b =>
+        b?.character && broll.normalizeMatchText(b.character).includes(broll.normalizeMatchText(term))
+      )?.character;
+      const searchName = fullBeatName && fullBeatName.length > term.length ? fullBeatName : term;
+      const ch = await broll.searchAniListCharacter(searchName, hintSeries).catch(() => null);
+      if (ch?.assets?.length) {
+        const portrait = ch.assets.find(a => a.role === 'character') || ch.assets[0];
+        const saved = await broll.downloadAsset(portrait).catch(() => null);
+        pushSaved(saved, { label: ch.name || term, role: 'character' });
+        continue;
+      }
+      const sr = await broll.searchMangaSeriesAssets(hintSeries || term, 6).catch(() => []);
+      if (sr.length) {
+        const best = sr.find(a => a.externalId?.startsWith('char_')) || sr[0];
+        const saved = await broll.downloadAsset(best).catch(() => null);
+        pushSaved(saved, { label: best.characterName || term, role: 'cover' });
+      }
+    }
+
+    // Grab an extra banner/cover if we only got 1 visual
+    if (visuals.length === 1 && (beatSeries[0] || parsed.allTerms[0])) {
+      const sr = await broll.searchMangaSeriesAssets(beatSeries[0] || parsed.allTerms[0], 4).catch(() => []);
+      const banner = sr.find(a => a.externalId?.startsWith('banner_') || a.externalId?.startsWith('cover_'));
+      if (banner) {
+        const saved = await broll.downloadAsset(banner).catch(() => null);
+        pushSaved(saved, { label: banner.creator || '', role: 'banner' });
+      }
+    }
+
+    return { isVs: parsed.isVs && visuals.length >= 2, visuals, sides: targets };
+  }
+
+  buildHookText(script = {}, isVs = false) {
+    const title = String(script?.title || script?.metadata?.strategy?.topic || 'EXPLAINED').trim();
+    const afterColon = title.includes(':') ? title.split(':').slice(1).join(':').trim() : '';
+    const source = (afterColon && afterColon.length <= 28 ? afterColon : title)
+      .replace(/[!?]+$/, '')
+      .trim();
+    const words = source.split(/\s+/).filter(Boolean);
+    if (isVs) {
+      const cleaned = (afterColon || 'ASLI OP LEGEND?')
+        .replace(/[:;,.!]+/g, ' ')
+        .replace(/\b(KAUN|HAI|WHO|IS|THE)\b/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const shortHook = cleaned ? cleaned.split(/\s+/).slice(0, 4).join(' ') : 'ASLI OP LEGEND?';
+      return shortHook.toUpperCase().slice(0, 26);
+    }
+    return words.slice(0, 4).join(' ').toUpperCase().slice(0, 28) || 'FULL EXPLAINED';
+  }
+
+  async composeArtThumbnail(script = {}, concept = {}, suffix = '') {
+    const width = 1280;
+    const height = 720;
+    const marker = suffix ? `_${suffix}` : '';
+    const outputPath = path.join(__dirname, '..', 'uploads', 'thumbnails', `thumbnail_art${marker}_${Date.now()}.png`);
+    const resolved = await this.resolveCharacterVisualsForScript(script);
+    if (!resolved.visuals.length) return null;
+
+    const hookText = this.escapeXml(this.buildHookText(script, resolved.isVs));
+    const badgeText = this.escapeXml(
+      (resolved.isVs
+        ? `${resolved.sides[0] || ''} VS ${resolved.sides[1] || ''}`
+        : (resolved.visuals[0]?.label || concept.secondaryText || 'EXPLAINED')
+      ).toUpperCase().slice(0, 38)
+    );
+
+    if (resolved.isVs && resolved.visuals.length >= 2) {
+      // Dramatic split VS clash thumbnail: Character 1 (left) vs Character 2 (right)
+      // Use position: 'north' so character faces & hair are cleanly framed without getting cropped!
+      const leftImg = await sharp(resolved.visuals[0].path, { failOn: 'none' })
+        .resize(640, height, { fit: 'cover', position: 'north' })
+        .modulate({ saturation: 1.22, brightness: 0.99 })
+        .toBuffer();
+      const rightImg = await sharp(resolved.visuals[1].path, { failOn: 'none' })
+        .resize(640, height, { fit: 'cover', position: 'north' })
+        .modulate({ saturation: 1.22, brightness: 0.99 })
+        .toBuffer();
+
+      const rawHookStr = this.buildHookText(script, resolved.isVs);
+      const vsFontSize = rawHookStr.length > 20 ? 64 : (rawHookStr.length > 15 ? 76 : 90);
+      const overlaySvg = Buffer.from(`
+        <svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="leftTint" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#6d28d9" stop-opacity="0.38"/>
+              <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+            </linearGradient>
+            <linearGradient id="rightTint" x1="100%" y1="0%" x2="0%" y2="0%">
+              <stop offset="0%" stop-color="#ea580c" stop-opacity="0.38"/>
+              <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+            </linearGradient>
+            <linearGradient id="bottomScrim" x1="0%" y1="0%" x2="0%" y2="100%">
+              <stop offset="0%" stop-color="#000000" stop-opacity="0"/>
+              <stop offset="55%" stop-color="#000000" stop-opacity="0.18"/>
+              <stop offset="100%" stop-color="#05060b" stop-opacity="0.92"/>
+            </linearGradient>
+            <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+              <feGaussianBlur stdDeviation="8" result="blur"/>
+              <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+            </filter>
+          </defs>
+          <rect x="0" y="0" width="640" height="${height}" fill="url(#leftTint)"/>
+          <rect x="640" y="0" width="640" height="${height}" fill="url(#rightTint)"/>
+          <rect x="0" y="0" width="${width}" height="${height}" fill="url(#bottomScrim)"/>
+          <polygon points="632,0 656,0 624,${height} 600,${height}" fill="#facc15" opacity="0.92" filter="url(#glow)"/>
+          <circle cx="634" cy="315" r="78" fill="#dc2626" stroke="#fde047" stroke-width="8" filter="url(#glow)"/>
+          <text x="634" y="342" text-anchor="middle" font-family="Arial Black, Impact, Arial, sans-serif" font-size="78" font-weight="900" fill="#ffffff" stroke="#000000" stroke-width="6" paint-order="stroke">VS</text>
+          <rect x="310" y="516" width="660" height="46" rx="23" fill="rgba(5,6,11,0.84)" stroke="#facc15" stroke-width="2.5"/>
+          <text x="640" y="548" text-anchor="middle" font-family="Arial, sans-serif" font-size="24" font-weight="800" fill="#fde047">${badgeText}</text>
+          <text x="640" y="654" text-anchor="middle" font-family="Arial Black, Impact, Arial, sans-serif" font-size="${vsFontSize}" font-weight="900" fill="#ffffff" stroke="#000000" stroke-width="16" paint-order="stroke" letter-spacing="1">${hookText}</text>
+        </svg>
+      `);
+
+      await sharp({ create: { width, height, channels: 4, background: { r: 8, g: 10, b: 18, alpha: 1 } } })
+        .composite([
+          { input: leftImg, left: 0, top: 0 },
+          { input: rightImg, left: 640, top: 0 },
+          { input: overlaySvg, left: 0, top: 0 }
+        ])
+        .png()
+        .toFile(outputPath);
+
+      return outputPath;
+    }
+
+    // Single-character hero thumbnail: blurred series backdrop + crisp character portrait + word-safe 2-line hook
+    const heroPath = resolved.visuals[0].path;
+    const bgPath = resolved.visuals[1]?.path || heroPath;
+    const bgImg = await sharp(bgPath, { failOn: 'none' })
+      .resize(width, height, { fit: 'cover', position: 'centre' })
+      .blur(18)
+      .modulate({ brightness: 0.45, saturation: 1.25 })
+      .toBuffer();
+    const heroImg = await sharp(heroPath, { failOn: 'none' })
+      .resize(580, height, { fit: 'cover', position: 'north' })
+      .modulate({ saturation: 1.18, brightness: 1.03 })
+      .toBuffer();
+
+    const rawHookSource = (() => {
+      const title = String(script?.title || script?.metadata?.strategy?.topic || 'EXPLAINED').trim();
+      const afterColon = title.includes(':') ? title.split(':').slice(1).join(':').trim() : title;
+      const hadQ = /\?/.test(afterColon);
+      const cleaned = afterColon.replace(/[:;,.!]+/g, ' ').replace(/\?/g, '').replace(/\s+/g, ' ').trim().toUpperCase();
+      return hadQ ? `${cleaned}?` : cleaned;
+    })();
+    const badgeNorm = badgeText.toLowerCase();
+    const skipStart = new Set(['KA', 'KI', 'KE', 'KO', 'OF', 'THE', 'AND', 'IN']);
+    const filteredWords = rawHookSource
+      .split(/\s+/)
+      .filter(Boolean)
+      .filter(w => !badgeNorm.includes(w.toLowerCase().replace(/\?$/, '')));
+    while (filteredWords.length > 1 && skipStart.has(filteredWords[0])) {
+      filteredWords.shift();
+    }
+    const linePool = (filteredWords.length >= 1 ? filteredWords : rawHookSource.split(/\s+/).filter(Boolean)).slice(0, 6);
+    const lines = [];
+    let cur = '';
+    for (const w of linePool) {
+      const next = cur ? `${cur} ${w}` : w;
+      if (next.length <= 13 || !cur) {
+        cur = next;
+      } else if (lines.length < 2) {
+        lines.push(cur);
+        cur = w;
+      } else {
+        break;
+      }
+    }
+    if (cur && lines.length < 3) lines.push(cur);
+    if (!lines.length) lines.push('EXPLAINED');
+    if (lines.length === 1) lines.push('EXPLAINED');
+    const textSvg = lines.length === 2
+      ? `<text x="58" y="345" font-family="Arial Black, Impact, Arial, sans-serif" font-size="82" font-weight="900" fill="#fde047" stroke="#000000" stroke-width="15" paint-order="stroke">${this.escapeXml(lines[0])}</text>
+        <text x="58" y="455" font-family="Arial Black, Impact, Arial, sans-serif" font-size="76" font-weight="900" fill="#ffffff" stroke="#000000" stroke-width="14" paint-order="stroke">${this.escapeXml(lines[1])}</text>`
+      : `<text x="58" y="315" font-family="Arial Black, Impact, Arial, sans-serif" font-size="72" font-weight="900" fill="#fde047" stroke="#000000" stroke-width="14" paint-order="stroke">${this.escapeXml(lines[0])}</text>
+        <text x="58" y="410" font-family="Arial Black, Impact, Arial, sans-serif" font-size="70" font-weight="900" fill="#ffffff" stroke="#000000" stroke-width="13" paint-order="stroke">${this.escapeXml(lines[1])}</text>
+        <text x="58" y="505" font-family="Arial Black, Impact, Arial, sans-serif" font-size="70" font-weight="900" fill="#fde047" stroke="#000000" stroke-width="13" paint-order="stroke">${this.escapeXml(lines[2])}</text>`;
+
+    const overlaySvg = Buffer.from(`
+      <svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <linearGradient id="leftFade" x1="0%" y1="0%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#05060b" stop-opacity="0.92"/>
+            <stop offset="56%" stop-color="#05060b" stop-opacity="0.72"/>
+            <stop offset="85%" stop-color="#05060b" stop-opacity="0"/>
+          </linearGradient>
+          <linearGradient id="accentBar" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#f59e0b"/>
+            <stop offset="100%" stop-color="#ef4444"/>
+          </linearGradient>
+        </defs>
+        <rect x="0" y="0" width="${width}" height="${height}" fill="url(#leftFade)"/>
+        <rect x="700" y="0" width="8" height="${height}" fill="url(#accentBar)" opacity="0.88"/>
+        <rect x="54" y="130" width="520" height="52" rx="26" fill="#dc2626"/>
+        <text x="314" y="166" text-anchor="middle" font-family="Arial, sans-serif" font-size="26" font-weight="800" fill="#ffffff">${badgeText.slice(0, 26)}</text>
+        ${textSvg}
+      </svg>
+    `);
+
+    await sharp(bgImg)
+      .composite([
+        { input: heroImg, left: 700, top: 0 },
+        { input: overlaySvg, left: 0, top: 0 }
+      ])
+      .png()
+      .toFile(outputPath);
+
+    return outputPath;
   }
 
   async initialize() {
@@ -36,11 +331,15 @@ class ThumbnailDesignerAgent {
       // Create thumbnail prompt for AI generation
       const prompt = await this.createPrompt(concept);
       
-      // Generate base thumbnail
-      const thumbnailPath = await this.createThumbnail(concept);
-      
-      // Add text overlay
-      const finalThumbnail = await this.addTextOverlay(thumbnailPath, concept);
+      // Try real character-art thumbnail first (VS split clash or hero portrait — NEVER plain gradient text!)
+      let finalThumbnail = await this.composeArtThumbnail(script, concept).catch(err => {
+        this.logger.warn(`Character-art thumbnail composition failed: ${err.message}`);
+        return null;
+      });
+      if (!finalThumbnail) {
+        const thumbnailPath = await this.createThumbnail(concept);
+        finalThumbnail = await this.addTextOverlay(thumbnailPath, concept);
+      }
       
       // Optimize for YouTube
       const optimizedThumbnail = await this.optimizeForYouTube(finalThumbnail);

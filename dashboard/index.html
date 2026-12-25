@@ -192,7 +192,7 @@
               <label><span>Videos per week</span><input name="cadencePerWeek" type="number" min="1" max="7" value="1"></label>
               <label><span>Videos per planning run</span><input name="videosPerRun" type="number" min="1" max="5" value="1"></label>
               <label><span>Default format</span><select name="defaultFormat"><option value="explainer">Explainer</option><option value="tutorial">Tutorial</option><option value="list">List</option><option value="review">Review</option><option value="story">Story</option></select></label>
-              <label><span>Default length</span><select name="defaultLength"><option value="short">Short · &lt; 1 min (45–58s)</option><option value="medium">Medium · 5–8 min</option><option value="long">Long · 9–15 min</option></select></label>
+              <label><span>Default length</span><select name="defaultLength"><option value="short">Short · &lt; 1 min (45–58s)</option><option value="short_3m">Extended Short · 2:40–2:55 min</option><option value="medium">Medium · 5–8 min</option><option value="long">Long · 9–15 min</option></select></label>
               <label><span>Primary outcome</span><select name="primaryKpi"><option value="views">Views</option><option value="watch_hours">Watch hours</option><option value="subscribers">Net subscribers</option><option value="engagement">Engagement rate</option><option value="revenue">Estimated revenue</option></select></label>
               <label><span>Target value</span><input name="targetValue" type="number" min="0.01" step="0.01" placeholder="100"></label>
               <label><span>Target window</span><select name="targetWindowDays"><option value="7">7 days</option><option value="28" selected>28 days</option><option value="90">90 days</option><option value="365">365 days</option></select></label>
@@ -377,6 +377,89 @@
       </section>
 
       <section id="settings-view" class="view">
+        <div id="auth-accounts-panel" class="panel auth-panel">
+          <div class="auth-panel-head">
+            <div>
+              <h2>Connected Accounts</h2>
+              <p class="auth-subtitle">Independent sign-in and logout for YouTube &amp; Google Gemini. OpenAI is completely optional.</p>
+            </div>
+            <button id="auth-refresh-button" type="button" class="button ghost small">Refresh status</button>
+          </div>
+          <div class="auth-grid">
+            <article class="auth-card" id="auth-card-youtube">
+              <div class="auth-card-top">
+                <strong>YouTube Channel</strong>
+                <span class="auth-pill" id="auth-pill-youtube">Checking...</span>
+              </div>
+              <p class="auth-meta" id="auth-meta-youtube">Connect your Google account to upload &amp; schedule videos directly on YouTube.</p>
+              <div class="auth-actions">
+                <button id="auth-yt-signin" type="button" class="button primary small">Sign in with Google</button>
+                <label class="button secondary small file-upload-btn" for="auth-yt-json-file">Upload JSON</label>
+                <input id="auth-yt-json-file" type="file" accept=".json,application/json" hidden>
+                <button id="auth-yt-logout" type="button" class="button danger small hidden">Logout</button>
+              </div>
+              <small id="auth-yt-redirect-hint" class="auth-hint"></small>
+              <details class="auth-config">
+                <summary>Paste Client ID &amp; Secret manually</summary>
+                <div class="auth-config-fields">
+                  <input id="auth-yt-client-id" type="text" placeholder="Client ID (*.apps.googleusercontent.com)">
+                  <input id="auth-yt-client-secret" type="password" placeholder="Client Secret">
+                  <button id="auth-yt-save-client" type="button" class="button secondary small">Save OAuth Client</button>
+                </div>
+              </details>
+            </article>
+
+            <article class="auth-card" id="auth-card-gemini">
+              <div class="auth-card-top">
+                <strong>Google Gemini</strong>
+                <span class="auth-pill" id="auth-pill-gemini">Checking...</span>
+              </div>
+              <p class="auth-meta" id="auth-meta-gemini">Independent Google Sign-In or API key for Gemini scripts, TTS voice &amp; images.</p>
+              <div class="auth-actions">
+                <button id="auth-gm-signin" type="button" class="button primary small">Sign in with Google</button>
+                <label class="button secondary small file-upload-btn" for="auth-gm-json-file">Upload JSON</label>
+                <input id="auth-gm-json-file" type="file" accept=".json,application/json" hidden>
+                <button id="auth-gm-logout" type="button" class="button danger small hidden">Logout Google</button>
+              </div>
+              <small id="auth-gm-redirect-hint" class="auth-hint"></small>
+              <div class="auth-config-fields">
+                <input id="auth-gm-api-key" type="password" placeholder="Or paste Gemini API Key (AIza...)">
+                <div class="auth-inline-btns">
+                  <button id="auth-gm-save-key" type="button" class="button secondary small">Save API Key</button>
+                  <button id="auth-gm-remove-key" type="button" class="button danger small hidden">Remove Key</button>
+                </div>
+              </div>
+              <details class="auth-config">
+                <summary>Paste Gemini OAuth Client manually</summary>
+                <div class="auth-config-fields">
+                  <input id="auth-gm-client-id" type="text" placeholder="Optional separate OAuth Client ID">
+                  <input id="auth-gm-client-secret" type="password" placeholder="Optional separate OAuth Client Secret">
+                  <input id="auth-gm-project-id" type="text" placeholder="Optional Google Cloud Project ID">
+                  <button id="auth-gm-save-client" type="button" class="button secondary small">Save Gemini OAuth Client</button>
+                </div>
+              </details>
+            </article>
+
+            <article class="auth-card auth-card-optional" id="auth-card-openai">
+              <div class="auth-card-top">
+                <strong>OpenAI <span class="auth-optional-tag">Optional</span></strong>
+                <span class="auth-pill opt" id="auth-pill-openai">Optional · Off</span>
+              </div>
+              <p class="auth-meta" id="auth-meta-openai">Not required when Google Gemini is connected. OpenAI API requires an API key (no consumer Google OAuth).</p>
+              <details class="auth-config">
+                <summary>Add optional OpenAI API key</summary>
+                <div class="auth-config-fields">
+                  <input id="auth-oa-api-key" type="password" placeholder="OpenAI API Key (sk-...)">
+                  <div class="auth-actions">
+                    <button id="auth-oa-connect" type="button" class="button secondary small">Connect OpenAI</button>
+                    <button id="auth-oa-logout" type="button" class="button danger small hidden">Logout</button>
+                  </div>
+                </div>
+              </details>
+            </article>
+          </div>
+        </div>
+
         <form id="profile-form" class="panel settings-form">
           <h2>Channel profile</h2>
           <div class="form-grid">
@@ -385,7 +468,8 @@
             <label class="full-row"><span>Channel goal</span><textarea name="goal" rows="2"></textarea></label>
             <label class="full-row"><span>Target audience</span><textarea name="targetAudience" rows="2"></textarea></label>
             <label><span>Brand voice</span><input name="brandVoice" placeholder="Clear, credible, engaging"></label>
-            <label><span>Timezone</span><input name="timezone" placeholder="America/Chicago"></label>
+            <label><span>Timezone</span><input name="timezone" placeholder="Asia/Kolkata"></label>
+            <label><span>Video &amp; dialogue language</span><select name="videoLanguage"><option value="hinglish">Roman Hindi (Hinglish)</option><option value="hinglish_casual">Casual Desi Hinglish (High Energy)</option><option value="hindi">Hindi (Devanagari / हिंदी)</option><option value="english">English</option></select><small>Permanent channel default for scripts, voiceover, captions &amp; YouTube language metadata.</small></label>
             <label class="full-row"><span>Default call to action</span><input name="callToAction"></label>
             <label class="full-row"><span>Visual direction</span><input name="visualStyle"></label>
             <label class="full-row"><span>Blocked topics or terms</span><input name="bannedTopics" placeholder="term one, term two"><small>Quality review blocks content containing these terms.</small></label>
@@ -406,8 +490,12 @@
             <label><span>Default local motion</span><select name="videoMotionEffect"><option value="kenburns">Ken Burns zoom &amp; pan</option><option value="static">Static crossfade</option></select></label>
             <label><span>Video provider</span><select name="videoProvider"><option value="slideshow">Local slideshow · no provider cost</option><option value="auto">Automatic capability routing</option><option value="seedance">ByteDance Seedance 2.5</option><option value="minimax_h3">MiniMax H3</option><option value="google_omni">Google Gemini Omni 1.2 Flash</option><option value="kling">Kuaishou Kling 4.0</option><option value="wan">Alibaba Wan 3.0</option></select><small id="video-provider-status">Provider credentials are checked at runtime.</small></label>
             <label><span>Generation mode</span><select name="videoGenerationMode"><option value="hybrid">Hybrid · generated clips + local assembly</option><option value="slideshow">Local slideshow only</option></select></label>
-            <label><span>Clip duration</span><input name="videoClipDuration" type="number" min="3" max="30" step="1"></label>
-            <label><span>Paid seconds cap</span><input name="videoMaxGeneratedSeconds" type="number" min="0" max="600" step="1"><small>Maximum provider-generated seconds per production.</small></label>
+            <label><span>Clip duration mode</span><select name="videoClipDurationMode"><option value="dynamic">Dynamic / Auto by dialogue</option><option value="fixed">Fixed duration</option></select><small>Dynamic cuts follow dialogue emotion, hooks &amp; action instead of locking every scene.</small></label>
+            <label><span>Scene Vision verification</span><select name="visionMatchMode"><option value="balanced">Balanced · Fast Vision check (recommended)</option><option value="strict">Strict · Reject wrong form/location &amp; retry</option><option value="off">Off · Skip Vision API calls (fastest)</option></select><small>Uses Gemini Vision + Fandom episode stills to match weak vs peak form &amp; location to dialogue.</small></label>
+            <label><span>Fixed clip duration <small>(0 = dynamic/none)</small></span><input name="videoClipDuration" type="number" min="0" max="60" step="0.5" placeholder="Dynamic"></label>
+            <label><span>Min shot seconds</span><input name="videoMinShotSeconds" type="number" min="0.8" max="10" step="0.1" value="1.5"><small>Fast action/hook cuts (e.g., 1.2–1.5s).</small></label>
+            <label><span>Max shot seconds</span><input name="videoMaxShotSeconds" type="number" min="1.5" max="30" step="0.5" value="6"><small>Prevents getting stuck on one image for minutes.</small></label>
+            <label><span>Paid seconds cap <small>(0 = no cap)</small></span><input name="videoMaxGeneratedSeconds" type="number" min="0" max="3600" step="1"><small>Maximum provider-generated seconds per production (0 = dynamic/unlimited).</small></label>
             <label><span>Background music track path <small>(optional)</small></span><input name="bgmTrackPath" maxlength="500" placeholder="data/audio/bed.mp3 — auto-ducked under voice"></label>
             <label><span>Music ducking bed volume</span><input name="bgmVolume" type="number" min="0.02" max="0.60" step="0.02" value="0.16"><small>0.02–0.60 before sidechain ducking.</small></label>
             <label class="full-row"><span>Pronunciation lexicon <small>(spoken-only — preserves visible captions &amp; translated brand names)</small></span><textarea name="pronunciationLexicon" rows="3" maxlength="8000" class="mono-textarea" placeholder="SQLite = sequel lite&#10;MCP = M C P&#10;darkzOGx = darkz O G x"></textarea><small>One rule per line (term = spoken pronunciation). Rewrites TTS synthesis and protects proper nouns across 10-language dubs.</small></label>
@@ -434,7 +522,7 @@
       </div>
       <div class="form-grid two">
         <label><span>Format</span><select name="style"><option value="explainer">Explainer</option><option value="tutorial">Tutorial</option><option value="list">List</option><option value="review">Review</option><option value="story">Story</option></select></label>
-        <label><span>Length</span><select name="length"><option value="short">Short · &lt; 1 min (45–58s)</option><option value="medium" selected>Medium · 5–8 min</option><option value="long">Long · 9–15 min</option></select></label>
+        <label><span>Length</span><select name="length"><option value="short">Short · &lt; 1 min (45–58s)</option><option value="short_3m">Extended Short · 2:40–2:55 min</option><option value="medium" selected>Medium · 5–8 min</option><option value="long">Long · 9–15 min</option></select></label>
         <label><span>Caption style</span><select name="captionStyle"><option value="kinetic-pop">Kinetic Pop (Shorts)</option><option value="karaoke-bold">Karaoke Bold</option><option value="clean-bottom">Clean Editorial</option><option value="classic-srt">Classic SRT</option></select></label>
         <label><span>Local motion</span><select name="motionEffect"><option value="kenburns" selected>Ken Burns zoom &amp; pan</option><option value="static">Static crossfade</option></select></label>
       </div>

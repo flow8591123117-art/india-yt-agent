@@ -5,6 +5,9 @@ const { AIVideoGenerator } = require('../utils/ai-video-generator');
 const { SceneRepairService } = require('../utils/scene-repair-service');
 const { getMediaDuration } = require('../utils/ffmpeg');
 const { writeCaptionArtifacts } = require('../utils/kinetic-captions-service');
+const { buildNarrationBeats, buildShotTimeline, stripVocalTags } = require('../utils/narration-timeline');
+const { getVideoLanguageConfig } = require('../utils/language-config');
+const { VisionMatcherService, normalizeVisionMode } = require('../utils/vision-matcher-service');
 
 class ProductionManagementAgent {
   constructor(db, credentials, options = {}) {
@@ -16,6 +19,7 @@ class ProductionManagementAgent {
     this.assets = new Map();
     this.aiVideoGenerator = new AIVideoGenerator(credentials, { db });
     this.sceneRepair = new SceneRepairService(db, this.aiVideoGenerator, { logger: this.logger });
+    this.visionMatcher = new VisionMatcherService({ gemini: this.aiVideoGenerator.gemini, logger: this.logger });
   }
 
   async initialize() {
@@ -306,28 +310,153 @@ class ProductionManagementAgent {
     return Math.min(100, priority);
   }
 
+  resolveAspectRatio(strategy = {}) {
+    const key = String(strategy?.requestedLengthKey || '').toLowerCase();
+    return ['short', 'short_3m'].includes(key) ? '9:16' : '16:9';
+  }
+
   async generateVideoContent(productionData) {
-    this.logger.info('Generating AI video content...');
+    this.logger.info('Generating dynamic beat-synced visual content...');
     
     try {
       const { script } = productionData;
-      
-      // Generate visual assets using DALL-E
-      const visualPrompts = this.createVisualPromptsFromScript(script);
+      const lenKey = String(script?.metadata?.strategy?.requestedLengthKey || productionData?.strategy?.requestedLengthKey || '').toLowerCase();
+      const isShort = ['short', 'short_3m'].includes(lenKey);
+      const aspectRatio = productionData.aspectRatio || (isShort ? '9:16' : '16:9');
+      const orientation = aspectRatio === '9:16' ? 'portrait' : 'landscape';
+      const seriesTitle = String(script?.metadata?.strategy?.topic || productionData?.strategy?.topic || script.title || 'Anime Manga').trim();
+      const shotBeats = buildNarrationBeats(script, { isShort });
+
+      // Pre-build a STRICT verified pool from the topic + every beat's series/character
+      // so a Solo Leveling vs Bleach video NEVER leaks Demon Slayer or random Openverse art!
+      const broll = this.aiVideoGenerator.stockBRoll;
+      const verifiedPool = broll?.buildVerifiedEntityPool
+        ? await broll.buildVerifiedEntityPool(seriesTitle, shotBeats).catch(() => [])
+        : [];
+      this.logger.info(`Verified visual pool built: ${verifiedPool.length} asset(s) for "${seriesTitle}"`);
+
+      // Dynamic beat-matched pool: match exact character & series per beat (up to 48 shots!)
+      const maxVisuals = Math.min(48, Math.max(8, shotBeats.length));
+      const sampledBeats = shotBeats.length <= maxVisuals
+        ? shotBeats
+        : Array.from({ length: maxVisuals }, (_, idx) =>
+            shotBeats[Math.round((idx * (shotBeats.length - 1)) / (maxVisuals - 1))]);
+
       const visualAssets = [];
+      const assetIndexByBeat = new Map();
+      const pathToIndex = new Map();
       const profile = await this.db.getChannelProfile?.() || {};
       const visualStyle = profile.visual_style || 'ethereal';
-      
-      for (const prompt of visualPrompts) {
-        const assets = await this.aiVideoGenerator.generateVisualAssets(prompt, visualStyle, 1);
-        visualAssets.push(...assets);
+      const visionMode = normalizeVisionMode(await this.db.getSetting?.('vision_match_mode'));
+      if (this.aiVideoGenerator.gemini && this.visionMatcher) {
+        this.visionMatcher.setGeminiClient(this.aiVideoGenerator.gemini);
       }
+      this.visionMatcher?.resetSessionBudget?.(visionMode === 'strict' ? 60 : 40);
+      const sourceStats = { fandom: 0, safebooru: 0, mangadex: 0, anilist: 0, other: 0, visionScored: 0 };
+
+      for (let i = 0; i < sampledBeats.length; i++) {
+        const beat = sampledBeats[i];
+        let assetPath = null;
+
+        // First try exact location + character + state (Fandom Wiki stills + Safebooru + MangaDex + AniList)
+        // verified via Gemini Vision so "weak E-rank" NEVER gets peak Shadow Monarch art!
+        if (broll?.findBestAssetForBeat) {
+          try {
+            const matched = await broll.findBestAssetForBeat({
+              seriesTitle,
+              series: beat.series,
+              character: beat.character,
+              characterState: beat.characterState || 'neutral',
+              location: beat.location,
+              arcHint: beat.arcHint || null,
+              visualQuery: beat.visualQuery,
+              text: beat.text,
+              orientation,
+              verifiedPool,
+              visionMatcher: visionMode !== 'off' ? this.visionMatcher : null,
+              visionMode
+            });
+            if (matched?.localPath && /\.(jpe?g|png|webp)$/i.test(matched.localPath)) {
+              assetPath = matched.localPath;
+              const prov = String(matched.provider || 'other').toLowerCase();
+              sourceStats[prov] = (sourceStats[prov] || 0) + 1;
+              if (typeof matched.visionScore === 'number') sourceStats.visionScored += 1;
+            }
+          } catch (_err) { /* fall through to paid image provider only */ }
+        }
+
+        // Only try PAID AI image generation (OpenAI / Gemini image) if stock lookup had nothing;
+        // NEVER fall back to generic random Openverse anime!
+        if (!assetPath && (this.aiVideoGenerator.openai || (this.aiVideoGenerator.gemini && !this.aiVideoGenerator._geminiImageQuotaExhausted))) {
+          const prompt = beat.visualQuery || `${beat.series || seriesTitle}: ${beat.character || beat.location || beat.label}`;
+          const assets = await this.aiVideoGenerator.generateVisualAssets(prompt, visualStyle, 1);
+          assetPath = assets.find(a => /\.(jpe?g|png|webp)$/i.test(String(a))) || null;
+        }
+
+        if (assetPath) {
+          const isMangaPage = /mangadex_panel_/i.test(assetPath);
+          if (isMangaPage && broll?.extractMangaSubPanels) {
+            const subPanels = await broll.extractMangaSubPanels(assetPath, 3).catch(() => [assetPath]);
+            const pickCrop = subPanels.find(p => !pathToIndex.has(p)) || subPanels[i % subPanels.length] || assetPath;
+            assetPath = pickCrop;
+          }
+          if (!pathToIndex.has(assetPath)) {
+            pathToIndex.set(assetPath, visualAssets.length);
+            visualAssets.push(assetPath);
+          }
+          assetIndexByBeat.set(i, pathToIndex.get(assetPath));
+        }
+      }
+      this.logger.info(`Visual matching stats (vision=${visionMode}): fandom=${sourceStats.fandom}, safebooru=${sourceStats.safebooru}, mangadex=${sourceStats.mangadex}, anilist=${sourceStats.anilist}, visionScored=${sourceStats.visionScored}, unique=${visualAssets.length}`);
+
+      const shotTimeline = shotBeats.map((beat, idx) => {
+        const beatSeriesNorm = String(beat.series || '').toLowerCase().trim();
+        const beatCharNorm = String(beat.character || '').toLowerCase().trim();
+        const approxSampled = shotBeats.length <= maxVisuals
+          ? idx
+          : Math.min(maxVisuals - 1, Math.round((idx * (maxVisuals - 1)) / Math.max(1, shotBeats.length - 1)));
+
+        // Strictly prevent off-by-one interpolation from showing the WRONG anime series!
+        let pickedSampled = approxSampled;
+        const sampledMatchesSeries = (sIdx) => {
+          if (!beatSeriesNorm) return true;
+          const sSer = String(sampledBeats[sIdx]?.series || '').toLowerCase().trim();
+          return sSer && (sSer === beatSeriesNorm || sSer.includes(beatSeriesNorm) || beatSeriesNorm.includes(sSer));
+        };
+        if (beatSeriesNorm && (!sampledMatchesSeries(pickedSampled) || !assetIndexByBeat.has(pickedSampled))) {
+          let bestIdx = -1;
+          let bestScore = Infinity;
+          for (let sIdx = 0; sIdx < sampledBeats.length; sIdx++) {
+            if (!assetIndexByBeat.has(sIdx) || !sampledMatchesSeries(sIdx)) continue;
+            const sChar = String(sampledBeats[sIdx]?.character || '').toLowerCase().trim();
+            const charPenalty = (beatCharNorm && sChar && sChar !== beatCharNorm) ? 2.5 : 0;
+            const statePenalty = (beat.characterState && sampledBeats[sIdx]?.characterState && beat.characterState !== sampledBeats[sIdx].characterState) ? 1.5 : 0;
+            const dist = Math.abs(sIdx - approxSampled) + charPenalty + statePenalty;
+            if (dist < bestScore) {
+              bestScore = dist;
+              bestIdx = sIdx;
+            }
+          }
+          if (bestIdx >= 0) pickedSampled = bestIdx;
+        }
+
+        const assetIndex = assetIndexByBeat.has(pickedSampled)
+          ? assetIndexByBeat.get(pickedSampled)
+          : (assetIndexByBeat.has(approxSampled)
+            ? assetIndexByBeat.get(approxSampled)
+            : (visualAssets.length ? idx % visualAssets.length : null));
+        return { ...beat, assetIndex };
+      });
       
+      productionData.aspectRatio = aspectRatio;
       productionData.assets.video = {
-        visualAssets: visualAssets,
+        visualAssets,
+        shotTimeline,
         duration: productionData.estimatedDuration,
         format: 'mp4',
-        resolution: '1920x1080',
+        resolution: aspectRatio === '9:16' ? '1080x1920' : '1920x1080',
+        aspectRatio,
+        orientation,
         fps: 30,
         generatedWith: 'AI'
       };
@@ -436,11 +565,14 @@ class ProductionManagementAgent {
     try {
       const audioPath = path.join(this.dataRoot || path.join(__dirname, '..', 'data'), 'audio', `${productionData.id}_narration.mp3`);
       
-      // Read the TTS script
+      // Read the TTS script & pass expressive per-beat metadata for Gemini 3.8 TTS
       const ttsText = await fs.readFile(productionData.assets.script.ttsPath, 'utf8');
+      const ttsBeats = Array.isArray(productionData.script?.beats) && productionData.script.beats.length
+        ? productionData.script.beats
+        : null;
       
       // Generate audio using AI TTS and retain the provider evidence returned by the generator.
-      const generatedPath = await this.aiVideoGenerator.generateTTSAudio(ttsText, audioPath);
+      const generatedPath = await this.aiVideoGenerator.generateTTSAudio(ttsText, audioPath, { ttsBeats });
       const evidence = this.aiVideoGenerator.lastNarrationResult || {};
       const usable = await this.aiVideoGenerator.isUsableAudioFile(generatedPath);
 
@@ -472,7 +604,7 @@ class ProductionManagementAgent {
   collectCaptionSegments(script = {}) {
     const segments = [];
     const pushText = (text) => {
-      const cleaned = String(text || '').replace(/\s+/g, ' ').trim();
+      const cleaned = stripVocalTags(String(text || '')).replace(/\s+/g, ' ').trim();
       if (cleaned) segments.push({ text: cleaned });
     };
 
@@ -545,10 +677,12 @@ class ProductionManagementAgent {
         text: seg.text,
         duration: Math.max(0.6, (counts[idx] / totalWords) * totalDuration)
       }));
+      const aspectRatio = productionData.aspectRatio || productionData.assets?.video?.aspectRatio || this.resolveAspectRatio(productionData.strategy);
+      const isShort = aspectRatio === '9:16';
       const artifacts = await writeCaptionArtifacts(weightedSegments, totalDuration, captionsBase, {
         styleId,
-        width: 1920,
-        height: 1080
+        width: isShort ? 1080 : 1920,
+        height: isShort ? 1920 : 1080
       });
       captionsPath = artifacts.srtPath;
       burnPath = artifacts.assPath || artifacts.srtPath;
@@ -558,12 +692,13 @@ class ProductionManagementAgent {
       await fs.writeFile(captionsPath, captions);
     }
 
+    const langCfg = getVideoLanguageConfig(productionData.strategy?.videoLanguage || productionData.script?.metadata?.strategy?.videoLanguage || studioSettings.stored?.video_language);
     productionData.assets.captions = {
       path: captionsPath,
       burnPath,
       styleId,
       format: path.extname(burnPath).slice(1) || 'srt',
-      language: 'en',
+      language: langCfg.captionCode,
       autoGenerated: true
     };
 
@@ -669,6 +804,33 @@ class ProductionManagementAgent {
         return await this.simulateVideoAssembly(productionData, 'Narration is missing');
       }
 
+      const totalDurationSec = this.aiVideoGenerator.parseDurationSeconds(productionData.estimatedDuration) || 60;
+      let actualDuration = totalDurationSec;
+      try {
+        if (await this.aiVideoGenerator.isUsableAudioFile(productionData.assets.audio?.path)) {
+          actualDuration = await getMediaDuration(productionData.assets.audio.path);
+        }
+      } catch (_error) { /* keep estimated duration */ }
+
+      const studioSettings = await this.aiVideoGenerator.getStudioMediaSettings().catch(() => ({ stored: {} }));
+      const stored = studioSettings.stored || {};
+      const aspectRatio = productionData.aspectRatio || productionData.assets?.video?.aspectRatio || this.resolveAspectRatio(productionData.strategy);
+      const isShort = aspectRatio === '9:16';
+      const rawBeats = productionData.assets?.video?.shotTimeline || [];
+      const shotTimeline = rawBeats.length
+        ? buildShotTimeline(
+            { beats: rawBeats },
+            actualDuration,
+            {
+              isShort,
+              clipDurationMode: stored.video_clip_duration_mode || 'dynamic',
+              minSeconds: Number(stored.video_min_shot_seconds) || undefined,
+              maxSeconds: Number(stored.video_max_shot_seconds) || undefined,
+              fixedClipDuration: Number(stored.video_clip_duration) || 0
+            }
+          ).map((shot, idx) => ({ ...shot, assetIndex: rawBeats[idx]?.assetIndex }))
+        : [];
+
       // Use AI Video Generator to create the final video
       const producedPath = await this.aiVideoGenerator.generateVideo(
         productionData.script,
@@ -681,6 +843,8 @@ class ProductionManagementAgent {
           estimatedDuration: productionData.estimatedDuration,
           captionStyle: productionData.captionStyle,
           motionEffect: productionData.motionEffect,
+          aspectRatio,
+          shotTimeline,
           burnCaptions: Boolean(productionData.assets?.captions?.burnPath || productionData.assets?.captions?.path),
           captionsPath: productionData.assets?.captions?.burnPath || productionData.assets?.captions?.path || null
         }
@@ -699,7 +863,7 @@ class ProductionManagementAgent {
         fileSize: stats.size,
         duration: productionData.estimatedDuration,
         generatedWith: 'AI',
-        resolution: '1920x1080',
+        resolution: aspectRatio === '9:16' ? '1080x1920' : '1920x1080',
         format: 'mp4',
         provider: this.aiVideoGenerator.lastVideoResult || { actualProvider: 'slideshow', model: 'local-ffmpeg' }
       };
@@ -753,15 +917,19 @@ class ProductionManagementAgent {
     return ready[0] || null;
   }
 
-  // Helper method to create visual prompts from script content
+  // Helper method to create dynamic visual prompts from script content
   createVisualPromptsFromScript(script) {
     const prompts = [];
     const baseTitle = String(script?.metadata?.strategy?.topic || script.title || 'Anime Manga').trim();
+    if (Array.isArray(script?.beats) && script.beats.length) {
+      for (const beat of script.beats) {
+        const cue = [beat.character, beat.location, beat.visualQuery].filter(Boolean).join(' ');
+        prompts.push(`${baseTitle}: ${cue || beat.label || beat.text.slice(0, 40)}`);
+      }
+      return prompts.slice(0, 48);
+    }
 
-    // Title prompt (kept series-first so manga/anime lookups match the exact series)
     prompts.push(`${baseTitle}: key cover art`);
-
-    // Content-based prompts
     if (script.mainContent && script.mainContent.sections) {
       script.mainContent.sections.forEach(section => {
         if (section.title) {
@@ -769,13 +937,10 @@ class ProductionManagementAgent {
         }
       });
     }
-
-    // Ensure at least 8 distinct visual cuts so scenes change every few seconds
-    while (prompts.length < 8) {
+    while (prompts.length < 12) {
       prompts.push(`${baseTitle}: manga panel scene ${prompts.length + 1}`);
     }
-
-    return prompts.slice(0, 8);
+    return prompts.slice(0, 24);
   }
 
   // Fallback simulation methods

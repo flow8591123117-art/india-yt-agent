@@ -5,46 +5,46 @@ const CAPTION_STYLES = {
   'kinetic-pop': {
     id: 'kinetic-pop',
     name: 'Kinetic Pop (Shorts)',
-    description: 'Bold 3-word bursts with gold active-word pop-in animation for Shorts and hooks.',
+    description: 'Floating viral 3-word bursts with crisp black outline & gold active-word pop (no bulky box).',
     format: 'ass',
     wordsPerChunk: 3,
     uppercase: true,
     fontName: 'Arial',
-    fontSize9x16: 82,
-    fontSize16x9: 64,
+    fontSize9x16: 66,
+    fontSize16x9: 60,
     primaryColour: '&H00FFFFFF',
-    highlightColour: '&H004DE1FF', // BGR for #FFE14D warm gold
+    highlightColour: '&H0026E0FF', // BGR for #FFE026 bright viral gold
     outlineColour: '&H00000000',
-    backColour: '&H64000000',
+    backColour: '&H80000000',
     borderStyle: 1,
     outline: 6,
-    shadow: 2,
+    shadow: 3,
     alignment: 2,
-    marginV9x16: 340,
-    marginV16x9: 95,
+    marginV9x16: 205,
+    marginV16x9: 84,
     popAnimation: true
   },
   'karaoke-bold': {
     id: 'karaoke-bold',
     name: 'Karaoke Bold',
-    description: 'High-contrast cyan active-word highlighting with dark pill backing.',
+    description: 'Clean floating bold captions with crisp black outline & glowing cyan active word (no solid box).',
     format: 'ass',
-    wordsPerChunk: 4,
+    wordsPerChunk: 3,
     uppercase: true,
     fontName: 'Arial',
-    fontSize9x16: 74,
-    fontSize16x9: 58,
-    primaryColour: '&H00F2F5F8',
-    highlightColour: '&H00E8FF52', // BGR for #52FFE8 mint-cyan
+    fontSize9x16: 60,
+    fontSize16x9: 56,
+    primaryColour: '&H00FFFFFF',
+    highlightColour: '&H00E8FF38', // BGR for #38FFE8 crisp neon cyan
     outlineColour: '&H00000000',
-    backColour: '&H9610131A',
-    borderStyle: 3,
-    outline: 8,
-    shadow: 0,
+    backColour: '&H88000000',
+    borderStyle: 1,
+    outline: 6,
+    shadow: 3,
     alignment: 2,
-    marginV9x16: 320,
-    marginV16x9: 90,
-    popAnimation: false
+    marginV9x16: 195,
+    marginV16x9: 78,
+    popAnimation: true
   },
   'clean-bottom': {
     id: 'clean-bottom',
@@ -198,17 +198,17 @@ function buildKineticASS(scenes, totalDuration, options = {}) {
   const width = Number(options.width || 1080);
   const height = Number(options.height || 1920);
   const vertical = height >= width;
-  const fontSize = vertical ? (style.fontSize9x16 || 76) : (style.fontSize16x9 || 56);
+  const fontSize = vertical ? (style.fontSize9x16 || 56) : (style.fontSize16x9 || 56);
   const marginV = vertical ? (style.marginV9x16 || 320) : (style.marginV16x9 || 80);
-  const marginH = vertical ? 64 : 110;
+  const marginH = vertical ? 72 : 110;
 
   const timedWords = buildTimedWords(scenes, totalDuration);
-  const chunks = chunkTimedWords(timedWords, style.wordsPerChunk || 3);
+  const chunks = chunkTimedWords(timedWords, vertical ? Math.min(3, style.wordsPerChunk || 3) : (style.wordsPerChunk || 3));
 
   const header = [
     '[Script Info]',
     'ScriptType: v4.00+',
-    'WrapStyle: 2',
+    'WrapStyle: 0',
     'ScaledBorderAndShadow: yes',
     `PlayResX: ${width}`,
     `PlayResY: ${height}`,

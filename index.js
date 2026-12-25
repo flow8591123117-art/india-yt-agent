@@ -39,6 +39,18 @@ const { LocalizationDubbingService, SUPPORTED_LANGUAGES } = require('./utils/loc
 const { DemoSeedService } = require('./utils/demo-seed-service');
 const { AIVideoGenerator } = require('./utils/ai-video-generator');
 const { formatPronunciationLexicon } = require('./utils/audio-mastering-service');
+const { normalizeVideoLanguage, getVideoLanguageConfig, listVideoLanguages } = require('./utils/language-config');
+const {
+  YOUTUBE_SCOPES,
+  GOOGLE_GEMINI_SCOPES,
+  createOAuthState,
+  consumeOAuthState,
+  fetchGoogleUserProfile,
+  buildOAuthRedirectUri,
+  parseGoogleOAuthClientJSON
+} = require('./utils/google-auth-service');
+const { google } = require('googleapis');
+const OpenAI = require('openai');
 const { SSEHub } = require('./utils/sse-hub');
 const { ChannelWorkspaceManager } = require('./utils/channel-workspace-manager');
 const { createWorkspacesRouter } = require('./routes/workspaces-routes');
@@ -391,7 +403,7 @@ class YouTubeAutomationAgent {
   }
 
   async initializeAgents(dataDir = this.dataRoot) {
-    const hasYouTubeAuth = Boolean(this.credentials?.credentials?.youtube && this.credentials?.tokens?.youtube);
+    const hasYouTubeAuth = Boolean(this.credentials?.hasYouTubeAuth?.() || (this.credentials?.credentials?.youtube && this.credentials?.tokens?.youtube));
     this.agents = {
       strategy: new ContentStrategyAgent(this.db, this.credentials),
       scriptWriter: new ScriptWriterAgent(this.db, this.credentials),
@@ -409,6 +421,67 @@ class YouTubeAutomationAgent {
       await agent.initialize();
       this.logger.info(`✓ ${name} agent initialized`);
     }
+  }
+
+  async refreshRuntimeAuth() {
+    const ctx = this._currentContext();
+    await this.credentials.loadCredentials().catch(() => {});
+    await this.credentials.loadTokens().catch(() => {});
+    const hasAI = this.credentials.hasAITextProvider();
+    const hasYT = this.credentials.hasYouTubeAuth();
+    ctx.setupRequired = !hasAI;
+    ctx.localOnlyMode = hasAI && !hasYT;
+    if (hasAI) {
+      await this.initializeAgents(ctx.paths?.dataDir || this.dataRoot);
+      const allowEnv = !ctx.meta?.isolatedCredentials;
+      ctx.scenes = ctx.agents.production?.sceneRepair || new SceneRepairService(
+        ctx.db,
+        ctx.agents.production?.aiVideoGenerator,
+        { logger: this.logger }
+      );
+      ctx.shorts = new ShortsRepurposingService(ctx.db, ctx.agents.publishing, {
+        logger: this.logger,
+        dataRoot: path.join(ctx.paths?.dataDir || this.dataRoot, 'shorts')
+      });
+      ctx.engagement = new AudienceEngagementService(
+        ctx.db,
+        ctx.credentials,
+        new AITextService(ctx.credentials, { allowEnvFallback: allowEnv }),
+        { logger: this.logger }
+      );
+      ctx.experiments = new GrowthExperimentService(
+        ctx.db,
+        ctx.agents.analytics,
+        ctx.agents.publishing,
+        { logger: this.logger }
+      );
+      ctx.localization = new LocalizationDubbingService(
+        ctx.db,
+        new AITextService(ctx.credentials, { allowEnvFallback: allowEnv }),
+        ctx.agents.production?.aiVideoGenerator,
+        ctx.credentials,
+        { logger: this.logger, dataRoot: path.join(ctx.paths?.dataDir || this.dataRoot, 'localizations') }
+      );
+      const savedTextModel = await ctx.db?.getSetting?.('ai_text_model');
+      if (savedTextModel) this.applyTextModelOverride(savedTextModel);
+    } else if (hasYT) {
+      ctx.agents = ctx.agents || {};
+      ctx.agents.publishing = new PublishingSchedulingAgent(ctx.db, ctx.credentials);
+      await ctx.agents.publishing.initialize();
+      ctx.agents.analytics = new AnalyticsOptimizationAgent(ctx.db, ctx.credentials);
+      await ctx.agents.analytics.initialize();
+    } else if (ctx.agents) {
+      delete ctx.agents.publishing;
+      delete ctx.agents.analytics;
+    }
+    this.emitEvent('auth_updated', this.credentials.getAuthStatus(), ctx.id);
+    return this.credentials.getAuthStatus();
+  }
+
+  renderOAuthCallbackHTML(ok, title, message) {
+    const safeTitle = String(title || '').replace(/[<>&"]/g, '');
+    const safeMsg = String(message || '').replace(/[<>&"]/g, '');
+    return `<!doctype html><html><head><meta charset="utf-8"><title>${safeTitle}</title><style>body{font-family:system-ui,sans-serif;background:#0e1116;color:#e6edf3;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}.card{max-width:440px;background:#161b22;border:1px solid #30363d;border-radius:14px;padding:24px;text-align:center}h1{margin:0 0 8px;font-size:20px;color:${ok ? '#3fb950' : '#f85149'}}p{margin:0 0 18px;color:#8b949e;line-height:1.5}a{display:inline-block;padding:10px 18px;border-radius:8px;background:#238636;color:#fff;text-decoration:none;font-weight:600}</style></head><body><div class="card"><h1>${safeTitle}</h1><p>${safeMsg}</p><a href="/">Back to Dashboard</a></div><script>try{if(window.opener){window.opener.postMessage({type:'oauth_done',ok:${ok}},window.location.origin);setTimeout(()=>window.close(),1200);}}catch(e){}</script></body></html>`;
   }
 
   async logCapabilitySummary() {
@@ -532,8 +605,8 @@ class YouTubeAutomationAgent {
       value.style = allowedStyles.has(style.toLowerCase()) ? style.toLowerCase() : style || null;
     }
 
-    if (!['short', 'medium', 'long'].includes(value.length)) {
-      return { valid: false, status: 400, error: 'length must be short, medium, or long' };
+    if (!['short', 'short_3m', 'medium', 'long'].includes(value.length)) {
+      return { valid: false, status: 400, error: 'length must be short, short_3m, medium, or long' };
     }
 
     if (body.strategyContext !== undefined && body.strategyContext !== null) {
@@ -626,7 +699,7 @@ class YouTubeAutomationAgent {
     if (!['explainer', 'tutorial', 'list', 'review', 'story'].includes(defaultFormat)) {
       throw new Error('defaultFormat is not supported');
     }
-    if (!['short', 'medium', 'long'].includes(defaultLength)) throw new Error('defaultLength is not supported');
+    if (!['short', 'short_3m', 'medium', 'long'].includes(defaultLength)) throw new Error('defaultLength is not supported');
     if (!['draft', 'active', 'paused'].includes(status)) throw new Error('status must be draft, active, or paused');
     if (!['views', 'watch_hours', 'subscribers', 'engagement', 'revenue'].includes(primaryKpi)) {
       throw new Error('primaryKpi is not supported');
@@ -863,6 +936,7 @@ class YouTubeAutomationAgent {
           recipes: listRecipes(),
           captionStyles: listCaptionStyles(),
           supportedLanguages: SUPPORTED_LANGUAGES,
+          videoLanguages: listVideoLanguages(),
           system: {
             version,
             initialized: this.isInitialized,
@@ -877,9 +951,9 @@ class YouTubeAutomationAgent {
             videoProviders: this.agents.production?.aiVideoGenerator?.mediaGeneration?.listProviders() || [],
             ttsProviders: (this.agents.production?.aiVideoGenerator || new AIVideoGenerator(this.credentials?.credentials || {}, { db: this.db })).listTTSProviders(),
             textProvider: {
-              provider: this.agents.strategy?.aiText?.providerName || null,
-              model: this.agents.strategy?.aiText?.model || null,
-              defaultModel: this.agents.strategy?.aiText?.defaultModel || null
+              provider: this.agents.strategy?.aiTextService?.providerName || this.agents.strategy?.aiText?.providerName || null,
+              model: this.agents.strategy?.aiTextService?.model || this.agents.strategy?.aiText?.model || null,
+              defaultModel: this.agents.strategy?.aiTextService?.defaultModel || this.agents.strategy?.aiText?.defaultModel || null
             },
             stockBrollAvailable: Boolean(
               this.credentials?.credentials?.pexels?.apiKey || process.env.PEXELS_API_KEY ||
@@ -1637,10 +1711,310 @@ class YouTubeAutomationAgent {
       return res.json({ success: true, paused: !this.scheduler.isEnabled });
     });
 
+    // --- Independent Auth Routes: YouTube Google OAuth, Gemini Google OAuth + Key, OpenAI Key ---
+    this.app.get('/api/auth/status', async (_req, res) => {
+      try {
+        await this.credentials.loadCredentials().catch(() => {});
+        await this.credentials.loadTokens().catch(() => {});
+        return res.json({ success: true, auth: this.credentials.getAuthStatus() });
+      } catch (error) {
+        return res.status(500).json({ success: false, error: error.message });
+      }
+    });
+
+    this.app.post('/api/auth/youtube/client', protect, async (req, res) => {
+      try {
+        const clientId = String(req.body?.clientId || '').trim();
+        const clientSecret = String(req.body?.clientSecret || '').trim();
+        const redirectUri = String(req.body?.redirectUri || buildOAuthRedirectUri(req, 'youtube')).trim();
+        if (!clientId || !clientSecret) {
+          return res.status(400).json({ success: false, error: 'YouTube Google OAuth Client ID and Client Secret are required.' });
+        }
+        await this.credentials.saveYouTubeOAuthClient({ clientId, clientSecret, redirectUri });
+        return res.json({ success: true, auth: this.credentials.getAuthStatus(), redirectUri });
+      } catch (error) {
+        return res.status(500).json({ success: false, error: error.message });
+      }
+    });
+
+    this.app.post('/api/auth/youtube/upload-json', protect, async (req, res) => {
+      try {
+        const payload = req.body?.json !== undefined ? req.body.json : req.body;
+        const parsed = parseGoogleOAuthClientJSON(payload);
+        const redirectUri = buildOAuthRedirectUri(req, 'youtube');
+        await this.credentials.saveYouTubeOAuthClient({
+          clientId: parsed.clientId,
+          clientSecret: parsed.clientSecret,
+          redirectUri
+        });
+        return res.json({
+          success: true,
+          auth: this.credentials.getAuthStatus(),
+          clientType: parsed.clientType,
+          projectId: parsed.projectId,
+          redirectUri
+        });
+      } catch (error) {
+        return res.status(400).json({ success: false, error: error.message });
+      }
+    });
+
+    this.app.post('/api/auth/youtube/start', protect, async (req, res) => {
+      try {
+        await this.credentials.loadCredentials().catch(() => {});
+        const yt = this.credentials.credentials?.youtube || (process.env.YOUTUBE_CLIENT_ID && process.env.YOUTUBE_CLIENT_SECRET
+          ? { client_id: process.env.YOUTUBE_CLIENT_ID, client_secret: process.env.YOUTUBE_CLIENT_SECRET }
+          : null);
+        if (!yt?.client_id || !yt?.client_secret) {
+          return res.status(400).json({
+            success: false,
+            error: 'Save your Google OAuth Client ID & Secret for YouTube first.'
+          });
+        }
+        const redirectUri = buildOAuthRedirectUri(req, 'youtube');
+        const oauth2Client = new google.auth.OAuth2(yt.client_id, yt.client_secret, redirectUri);
+        const state = createOAuthState({ service: 'youtube', workspaceId: this.currentWorkspaceId(), redirectUri });
+        const authUrl = oauth2Client.generateAuthUrl({
+          access_type: 'offline',
+          prompt: 'consent select_account',
+          scope: [...YOUTUBE_SCOPES],
+          state
+        });
+        return res.json({ success: true, authUrl, redirectUri });
+      } catch (error) {
+        return res.status(500).json({ success: false, error: error.message });
+      }
+    });
+
+    this.app.get('/api/auth/youtube/callback', async (req, res) => {
+      try {
+        const { code, state, error: oauthErr } = req.query || {};
+        if (oauthErr) return res.status(400).send(this.renderOAuthCallbackHTML(false, 'YouTube sign-in cancelled', String(oauthErr)));
+        const saved = consumeOAuthState(String(state || ''), 'youtube');
+        if (!saved || !code) return res.status(400).send(this.renderOAuthCallbackHTML(false, 'Invalid or expired session', 'Please start Sign in with Google again from the dashboard.'));
+        await this.runInWorkspace(saved.workspaceId || 'default', async () => {
+          await this.credentials.loadCredentials().catch(() => {});
+          const yt = this.credentials.credentials?.youtube || {
+            client_id: process.env.YOUTUBE_CLIENT_ID,
+            client_secret: process.env.YOUTUBE_CLIENT_SECRET
+          };
+          const oauth2Client = new google.auth.OAuth2(yt.client_id, yt.client_secret, saved.redirectUri);
+          const { tokens } = await oauth2Client.getToken(String(code));
+          oauth2Client.setCredentials(tokens);
+          const profile = await fetchGoogleUserProfile(oauth2Client);
+          let channelMeta = {};
+          try {
+            const ytApi = google.youtube({ version: 'v3', auth: oauth2Client });
+            const chRes = await ytApi.channels.list({ part: 'snippet', mine: true, maxResults: 1 });
+            const ch = chRes?.data?.items?.[0];
+            if (ch) {
+              channelMeta = {
+                channelId: ch.id,
+                channelTitle: ch.snippet?.title || null,
+                channelAvatar: ch.snippet?.thumbnails?.default?.url || null
+              };
+            }
+          } catch (_err) { /* channel lookup optional */ }
+          await this.credentials.saveYouTubeTokens(tokens, {
+            ...profile,
+            ...channelMeta,
+            connectedAt: new Date().toISOString()
+          });
+          await this.refreshRuntimeAuth();
+        });
+        return res.send(this.renderOAuthCallbackHTML(true, 'YouTube connected!', 'You can return to the dashboard — your channel is ready for direct scheduling & uploads.'));
+      } catch (error) {
+        return res.status(500).send(this.renderOAuthCallbackHTML(false, 'YouTube sign-in failed', error.message));
+      }
+    });
+
+    this.app.post('/api/auth/youtube/logout', protect, async (_req, res) => {
+      try {
+        const result = await this.credentials.disconnectYouTube();
+        const auth = await this.refreshRuntimeAuth();
+        return res.json({ success: true, ...result, auth });
+      } catch (error) {
+        return res.status(500).json({ success: false, error: error.message });
+      }
+    });
+
+    this.app.post('/api/auth/gemini/client', protect, async (req, res) => {
+      try {
+        const clientId = String(req.body?.clientId || '').trim();
+        const clientSecret = String(req.body?.clientSecret || '').trim();
+        const projectId = String(req.body?.projectId || '').trim();
+        const redirectUri = String(req.body?.redirectUri || buildOAuthRedirectUri(req, 'gemini')).trim();
+        if (!clientId || !clientSecret) {
+          return res.status(400).json({ success: false, error: 'Gemini Google OAuth Client ID and Client Secret are required.' });
+        }
+        await this.credentials.saveGeminiOAuthClient({ clientId, clientSecret, redirectUri, projectId });
+        return res.json({ success: true, auth: this.credentials.getAuthStatus(), redirectUri });
+      } catch (error) {
+        return res.status(500).json({ success: false, error: error.message });
+      }
+    });
+
+    this.app.post('/api/auth/gemini/upload-json', protect, async (req, res) => {
+      try {
+        const payload = req.body?.json !== undefined ? req.body.json : req.body;
+        const parsed = parseGoogleOAuthClientJSON(payload);
+        const redirectUri = buildOAuthRedirectUri(req, 'gemini');
+        await this.credentials.saveGeminiOAuthClient({
+          clientId: parsed.clientId,
+          clientSecret: parsed.clientSecret,
+          redirectUri,
+          projectId: parsed.projectId || ''
+        });
+        return res.json({
+          success: true,
+          auth: this.credentials.getAuthStatus(),
+          clientType: parsed.clientType,
+          projectId: parsed.projectId,
+          redirectUri
+        });
+      } catch (error) {
+        return res.status(400).json({ success: false, error: error.message });
+      }
+    });
+
+    this.app.post('/api/auth/gemini/start', protect, async (req, res) => {
+      try {
+        await this.credentials.loadCredentials().catch(() => {});
+        const cfg = this.credentials.credentials?.geminiOAuth || this.credentials.credentials?.youtube || (
+          process.env.GEMINI_OAUTH_CLIENT_ID && process.env.GEMINI_OAUTH_CLIENT_SECRET
+            ? { client_id: process.env.GEMINI_OAUTH_CLIENT_ID, client_secret: process.env.GEMINI_OAUTH_CLIENT_SECRET }
+            : null
+        );
+        if (!cfg?.client_id || !cfg?.client_secret) {
+          return res.status(400).json({
+            success: false,
+            error: 'Save a Google OAuth Client ID & Secret for Gemini (or YouTube, which can share the OAuth app client).'
+          });
+        }
+        const redirectUri = buildOAuthRedirectUri(req, 'gemini');
+        const oauth2Client = new google.auth.OAuth2(cfg.client_id, cfg.client_secret, redirectUri);
+        const state = createOAuthState({ service: 'gemini', workspaceId: this.currentWorkspaceId(), redirectUri });
+        const authUrl = oauth2Client.generateAuthUrl({
+          access_type: 'offline',
+          prompt: 'consent select_account',
+          scope: [...GOOGLE_GEMINI_SCOPES],
+          state
+        });
+        return res.json({ success: true, authUrl, redirectUri });
+      } catch (error) {
+        return res.status(500).json({ success: false, error: error.message });
+      }
+    });
+
+    this.app.get('/api/auth/gemini/callback', async (req, res) => {
+      try {
+        const { code, state, error: oauthErr } = req.query || {};
+        if (oauthErr) return res.status(400).send(this.renderOAuthCallbackHTML(false, 'Gemini sign-in cancelled', String(oauthErr)));
+        const saved = consumeOAuthState(String(state || ''), 'gemini');
+        if (!saved || !code) return res.status(400).send(this.renderOAuthCallbackHTML(false, 'Invalid or expired session', 'Please start Gemini Sign in with Google again from the dashboard.'));
+        await this.runInWorkspace(saved.workspaceId || 'default', async () => {
+          await this.credentials.loadCredentials().catch(() => {});
+          const cfg = this.credentials.credentials?.geminiOAuth || this.credentials.credentials?.youtube || {
+            client_id: process.env.GEMINI_OAUTH_CLIENT_ID,
+            client_secret: process.env.GEMINI_OAUTH_CLIENT_SECRET
+          };
+          const oauth2Client = new google.auth.OAuth2(cfg.client_id, cfg.client_secret, saved.redirectUri);
+          const { tokens } = await oauth2Client.getToken(String(code));
+          oauth2Client.setCredentials(tokens);
+          const profile = await fetchGoogleUserProfile(oauth2Client);
+          await this.credentials.saveGeminiTokens(tokens, {
+            ...profile,
+            connectedAt: new Date().toISOString()
+          });
+          await this.refreshRuntimeAuth();
+        });
+        return res.send(this.renderOAuthCallbackHTML(true, 'Gemini connected!', 'Google Sign-In for Gemini succeeded (separate from YouTube).'));
+      } catch (error) {
+        return res.status(500).send(this.renderOAuthCallbackHTML(false, 'Gemini sign-in failed', error.message));
+      }
+    });
+
+    this.app.post('/api/auth/gemini/logout', protect, async (_req, res) => {
+      try {
+        const result = await this.credentials.disconnectGeminiOAuth();
+        const auth = await this.refreshRuntimeAuth();
+        return res.json({ success: true, ...result, auth });
+      } catch (error) {
+        return res.status(500).json({ success: false, error: error.message });
+      }
+    });
+
+    this.app.post('/api/auth/gemini/api-key', protect, async (req, res) => {
+      try {
+        const apiKey = String(req.body?.apiKey || '').trim();
+        const model = String(req.body?.model || '').trim() || undefined;
+        if (!apiKey) return res.status(400).json({ success: false, error: 'Gemini API key is required.' });
+        await this.credentials.saveGeminiApiKey({ apiKey, model });
+        const auth = await this.refreshRuntimeAuth();
+        return res.json({ success: true, auth });
+      } catch (error) {
+        return res.status(500).json({ success: false, error: error.message });
+      }
+    });
+
+    this.app.delete('/api/auth/gemini/api-key', protect, async (_req, res) => {
+      try {
+        await this.credentials.disconnectGeminiApiKey();
+        const auth = await this.refreshRuntimeAuth();
+        return res.json({ success: true, auth });
+      } catch (error) {
+        return res.status(500).json({ success: false, error: error.message });
+      }
+    });
+
+    this.app.post('/api/auth/openai/connect', protect, async (req, res) => {
+      try {
+        const apiKey = String(req.body?.apiKey || '').trim();
+        const model = String(req.body?.model || '').trim() || undefined;
+        if (!apiKey || !apiKey.startsWith('sk-')) {
+          return res.status(400).json({ success: false, error: 'Enter a valid OpenAI API key starting with sk-.' });
+        }
+        // Validate live against OpenAI before saving
+        try {
+          const client = new OpenAI({ apiKey });
+          await client.models.list();
+        } catch (verifyError) {
+          return res.status(401).json({
+            success: false,
+            error: `OpenAI rejected this key: ${String(verifyError?.message || verifyError).slice(0, 160)}`
+          });
+        }
+        await this.credentials.saveOpenAIApiKey({ apiKey, model });
+        const auth = await this.refreshRuntimeAuth();
+        return res.json({ success: true, auth });
+      } catch (error) {
+        return res.status(500).json({ success: false, error: error.message });
+      }
+    });
+
+    this.app.post('/api/auth/openai/logout', protect, async (_req, res) => {
+      try {
+        await this.credentials.disconnectOpenAI();
+        const auth = await this.refreshRuntimeAuth();
+        return res.json({ success: true, auth });
+      } catch (error) {
+        return res.status(500).json({ success: false, error: error.message });
+      }
+    });
+
     this.app.put('/api/settings', protect, async (req, res) => {
       const allowed = ['approval_required', 'notification_enabled', 'channel_timezone', 'max_daily_posts', 'content_buffer_days'];
       for (const key of allowed) {
         if (req.body?.[key] !== undefined) await this.db.setSetting(key, String(req.body[key]));
+      }
+      if (req.body?.video_language !== undefined) {
+        const normalizedLang = normalizeVideoLanguage(req.body.video_language);
+        await this.db.setSetting('video_language', normalizedLang);
+      }
+      if (req.body?.vision_match_mode !== undefined) {
+        const vMode = String(req.body.vision_match_mode || 'balanced').trim().toLowerCase();
+        if (!['strict', 'balanced', 'off'].includes(vMode)) return res.status(400).json({ error: 'Vision match mode must be strict, balanced, or off' });
+        await this.db.setSetting('vision_match_mode', vMode);
       }
       const provider = req.body?.video_provider;
       if (provider !== undefined) {
@@ -1653,14 +2027,35 @@ class YouTubeAutomationAgent {
         if (!['hybrid', 'slideshow'].includes(mode)) return res.status(400).json({ error: 'Unsupported video generation mode' });
         await this.db.setSetting('video_generation_mode', mode);
       }
+      if (req.body?.video_clip_duration_mode !== undefined) {
+        const clipMode = String(req.body.video_clip_duration_mode || 'dynamic').trim().toLowerCase();
+        if (!['dynamic', 'fixed'].includes(clipMode)) return res.status(400).json({ error: 'Clip duration mode must be dynamic or fixed' });
+        await this.db.setSetting('video_clip_duration_mode', clipMode);
+      }
       if (req.body?.video_clip_duration !== undefined) {
-        const value = Number(req.body.video_clip_duration);
-        if (!Number.isInteger(value) || value < 3 || value > 30) return res.status(400).json({ error: 'Clip duration must be between 3 and 30 seconds' });
-        await this.db.setSetting('video_clip_duration', String(value));
+        const raw = String(req.body.video_clip_duration ?? '').trim().toLowerCase();
+        if (raw === '' || raw === '0' || raw === 'none' || raw === 'dynamic' || raw === 'auto') {
+          await this.db.setSetting('video_clip_duration', '');
+          await this.db.setSetting('video_clip_duration_mode', 'dynamic');
+        } else {
+          const value = Number(raw);
+          if (!Number.isFinite(value) || value < 1 || value > 60) return res.status(400).json({ error: 'Clip duration must be dynamic (0/blank) or between 1 and 60 seconds' });
+          await this.db.setSetting('video_clip_duration', String(value));
+        }
+      }
+      if (req.body?.video_min_shot_seconds !== undefined) {
+        const value = Number(req.body.video_min_shot_seconds);
+        if (!Number.isFinite(value) || value < 0.8 || value > 10) return res.status(400).json({ error: 'Min shot seconds must be between 0.8 and 10' });
+        await this.db.setSetting('video_min_shot_seconds', String(value));
+      }
+      if (req.body?.video_max_shot_seconds !== undefined) {
+        const value = Number(req.body.video_max_shot_seconds);
+        if (!Number.isFinite(value) || value < 1.5 || value > 30) return res.status(400).json({ error: 'Max shot seconds must be between 1.5 and 30' });
+        await this.db.setSetting('video_max_shot_seconds', String(value));
       }
       if (req.body?.video_max_generated_seconds !== undefined) {
         const value = Number(req.body.video_max_generated_seconds);
-        if (!Number.isInteger(value) || value < 0 || value > 600) return res.status(400).json({ error: 'Generated seconds cap must be between 0 and 600' });
+        if (!Number.isInteger(value) || value < 0 || value > 3600) return res.status(400).json({ error: 'Generated seconds cap must be between 0 (unlimited) and 3600' });
         await this.db.setSetting('video_max_generated_seconds', String(value));
       }
       if (req.body?.tts_provider !== undefined) {
@@ -2118,6 +2513,7 @@ class YouTubeAutomationAgent {
     const profile = await this.db.getChannelProfile() || {};
     const lengthLabels = {
       short: '45-58 seconds (under 1 minute YouTube Short)',
+      short_3m: '2:40-2:55 minutes (extended vertical YouTube Short under 3:00)',
       medium: '5-8 minutes',
       long: '9-15 minutes'
     };
@@ -2142,6 +2538,9 @@ class YouTubeAutomationAgent {
       generated.channelConstraints = strategyContext.constraints || null;
       generated.contentPillar = strategyContext.pillar || null;
       generated.callToAction = profile.call_to_action || null;
+      const savedVideoLang = normalizeVideoLanguage(await this.db.getSetting('video_language'));
+      generated.videoLanguage = savedVideoLang;
+      generated.languageCode = getVideoLanguageConfig(savedVideoLang).youtubeCode;
       generated.researchSources = Array.isArray(strategyContext.researchSources)
         ? strategyContext.researchSources
         : [];
@@ -2172,7 +2571,13 @@ class YouTubeAutomationAgent {
       jobId,
       'seo',
       52,
-      () => this.agents.seoOptimizer.optimize(script, strategy)
+      async () => {
+        const result = await this.agents.seoOptimizer.optimize(script, strategy);
+        if (result && strategy.languageCode) {
+          result.metadata = { ...(result.metadata || {}), language: strategy.languageCode };
+        }
+        return result;
+      }
     );
     this.logger.info('SEO optimization complete');
 
@@ -2291,6 +2696,10 @@ class YouTubeAutomationAgent {
     if (input.privacyStatus !== undefined) {
       if (!['private', 'unlisted', 'public'].includes(input.privacyStatus)) throw new Error('Invalid privacy status');
       output.privacyStatus = input.privacyStatus;
+    }
+    if (input.scheduleTarget !== undefined) {
+      if (!['youtube', 'local', 'now'].includes(input.scheduleTarget)) throw new Error('Invalid schedule target');
+      output.scheduleTarget = input.scheduleTarget;
     }
     if (input.factChecked !== undefined) output.factChecked = input.factChecked === true;
     if (input.rightsConfirmed !== undefined) output.rightsConfirmed = input.rightsConfirmed === true;
@@ -2525,17 +2934,68 @@ class YouTubeAutomationAgent {
       throw error;
     }
 
+    // Direct YouTube scheduling: upload immediately with status.publishAt so YouTube
+    // itself publishes the video automatically (no need to keep the server running!)
+    const requestedTarget = input.scheduleTarget || editorData.scheduleTarget || (this.credentials?.hasYouTubeAuth?.() ? 'youtube' : 'local');
+    let youtubeScheduleResult = null;
+    let scheduleMessage = `${productionData.script.title} is scheduled locally for ${scheduleEntry.publishTime}`;
+
+    if (requestedTarget === 'now' || requestedTarget === 'youtube') {
+      if (this.agents.publishing && this.credentials?.hasYouTubeAuth?.()) {
+        try {
+          youtubeScheduleResult = await this.agents.publishing.publishContent(bundle.id, {
+            publishNow: requestedTarget === 'now'
+          });
+          scheduleEntry = youtubeScheduleResult;
+          const isUploadedFuture = youtubeScheduleResult.status === 'uploaded';
+          await this.db.updateProductionStatus(bundle.id, isUploadedFuture ? 'uploaded' : 'published');
+          scheduleMessage = isUploadedFuture
+            ? `${productionData.script.title} uploaded & scheduled directly on YouTube for ${youtubeScheduleResult.publishTime}`
+            : `${productionData.script.title} published live on YouTube`;
+        } catch (ytErr) {
+          this.logger.warn(`Direct YouTube ${requestedTarget} failed; keeping queued locally: ${ytErr.message}`);
+          await this.db.updateProductionStatus(bundle.id, 'scheduled');
+          await this.db.saveContentReview(bundle.id, {
+            status: 'approved', editorData, qualityChecks: quality.checks,
+            reviewNotes: `Approved & queued locally (direct YouTube upload failed: ${ytErr.message})`,
+            reviewedAt: new Date().toISOString()
+          });
+          return {
+            productionId,
+            reviewStatus: 'approved',
+            qualityScore: quality.score,
+            schedule: scheduleEntry,
+            directYouTubeAttempted: true,
+            directYouTubeError: ytErr.message
+          };
+        }
+      } else {
+        await this.db.updateProductionStatus(bundle.id, 'scheduled');
+        scheduleMessage = `${productionData.script.title} approved & queued locally (connect YouTube to schedule directly on your channel)`;
+      }
+    } else {
+      await this.db.updateProductionStatus(bundle.id, 'scheduled');
+    }
+
     await this.db.saveContentReview(bundle.id, {
       status: 'approved', editorData, qualityChecks: quality.checks,
-      reviewNotes: input.reviewNotes || 'Approved by operator', reviewedAt: new Date().toISOString()
+      reviewNotes: input.reviewNotes || (youtubeScheduleResult ? `Approved & ${youtubeScheduleResult.status === 'uploaded' ? 'scheduled on YouTube' : 'published on YouTube'}` : 'Approved by operator'),
+      reviewedAt: new Date().toISOString()
     });
-    await this.db.updateProductionStatus(bundle.id, 'scheduled');
     await this.operator.notify({
-      type: 'content_approved', level: 'success', title: 'Content approved',
-      message: `${productionData.script.title} is scheduled for ${scheduleEntry.publishTime}`,
-      data: { productionId, publishTime: scheduleEntry.publishTime }
+      type: 'content_approved', level: 'success', title: youtubeScheduleResult ? (youtubeScheduleResult.status === 'uploaded' ? 'Scheduled on YouTube' : 'Published on YouTube') : 'Content approved',
+      message: scheduleMessage,
+      data: { productionId, publishTime: scheduleEntry.publishTime, youtubeUrl: scheduleEntry.youtubeUrl || null }
     });
-    return { productionId, reviewStatus: 'approved', qualityScore: quality.score, schedule: scheduleEntry };
+    return {
+      productionId,
+      reviewStatus: 'approved',
+      qualityScore: quality.score,
+      schedule: scheduleEntry,
+      youtubeUrl: scheduleEntry.youtubeUrl || null,
+      youtubeStudioUrl: scheduleEntry.youtubeStudioUrl || null,
+      scheduledOnYouTube: Boolean(youtubeScheduleResult && youtubeScheduleResult.status === 'uploaded')
+    };
   }
 
   async start() {

@@ -5,6 +5,13 @@ const inquirer = require('inquirer');
 const chalk = require('chalk');
 const { Logger } = require('./logger');
 const { PROVIDERS, GEMINI_MODELS, GEMINI_DEFAULT_MODEL } = require('./ai-text-service');
+const {
+  YOUTUBE_SCOPES,
+  GOOGLE_GEMINI_SCOPES,
+  getOAuthClientConfig,
+  hasGeminiOAuthTokens,
+  revokeGoogleToken
+} = require('./google-auth-service');
 
 // API keys and OAuth tokens are owner-only (0600). writeFile's mode applies only
 // when the file is created, so files written by older versions are tightened too.
@@ -112,16 +119,11 @@ class CredentialManager {
       this.credentials.youtube.redirect_uris[0]
     );
 
-    const scopes = [
-      'https://www.googleapis.com/auth/youtube.upload',
-      'https://www.googleapis.com/auth/youtube',
-      'https://www.googleapis.com/auth/youtube.readonly',
-      'https://www.googleapis.com/auth/yt-analytics.readonly',
-      'https://www.googleapis.com/auth/youtube.force-ssl'
-    ];
+    const scopes = [...YOUTUBE_SCOPES];
 
     const authUrl = oauth2Client.generateAuthUrl({
       access_type: 'offline',
+      prompt: 'consent',
       scope: scopes,
     });
 
@@ -147,18 +149,201 @@ class CredentialManager {
   }
 
   getYouTubeAuth() {
-    if (!this.credentials.youtube || !this.tokens.youtube) {
+    const clientCfg = getOAuthClientConfig(this.credentials, 'youtube');
+    if (!clientCfg || !this.tokens.youtube) {
       throw new Error('YouTube credentials not configured');
     }
 
     const oauth2Client = new google.auth.OAuth2(
-      this.credentials.youtube.client_id,
-      this.credentials.youtube.client_secret,
-      this.credentials.youtube.redirect_uris[0]
+      clientCfg.client_id,
+      clientCfg.client_secret,
+      clientCfg.redirect_uris?.[0] || 'http://127.0.0.1:3456/api/auth/youtube/callback'
     );
 
     oauth2Client.setCredentials(this.tokens.youtube);
     return oauth2Client;
+  }
+
+  hasYouTubeAuth() {
+    const clientCfg = getOAuthClientConfig(this.credentials, 'youtube');
+    return Boolean(clientCfg?.client_id && clientCfg?.client_secret && (this.tokens?.youtube?.refresh_token || this.tokens?.youtube?.access_token));
+  }
+
+  hasGeminiOAuth() {
+    return hasGeminiOAuthTokens(this);
+  }
+
+  getGeminiOAuthClient(redirectUri = null) {
+    const clientCfg = getOAuthClientConfig(this.credentials, 'gemini');
+    if (!clientCfg) throw new Error('Google OAuth Client ID and Secret are not configured for Gemini');
+    const client = new google.auth.OAuth2(
+      clientCfg.client_id,
+      clientCfg.client_secret,
+      redirectUri || clientCfg.redirect_uris?.[0] || 'http://127.0.0.1:3456/api/auth/gemini/callback'
+    );
+    if (this.tokens?.gemini) client.setCredentials(this.tokens.gemini);
+    return client;
+  }
+
+  async saveYouTubeOAuthClient({ clientId, clientSecret, redirectUri }) {
+    this.credentials.youtube = {
+      ...(this.credentials.youtube || {}),
+      client_id: String(clientId).trim(),
+      client_secret: String(clientSecret).trim(),
+      redirect_uris: [String(redirectUri || 'http://127.0.0.1:3456/api/auth/youtube/callback').trim()]
+    };
+    await this.saveCredentials();
+  }
+
+  async saveGeminiOAuthClient({ clientId, clientSecret, redirectUri, projectId }) {
+    this.credentials.geminiOAuth = {
+      ...(this.credentials.geminiOAuth || {}),
+      client_id: String(clientId).trim(),
+      client_secret: String(clientSecret).trim(),
+      redirect_uris: [String(redirectUri || 'http://127.0.0.1:3456/api/auth/gemini/callback').trim()],
+      ...(projectId ? { projectId: String(projectId).trim() } : {})
+    };
+    if (projectId) {
+      this.credentials.gemini = { ...(this.credentials.gemini || {}), oauthProjectId: String(projectId).trim() };
+    }
+    await this.saveCredentials();
+  }
+
+  async saveGeminiTokens(tokens, meta = null) {
+    this.tokens.gemini = {
+      ...(this.tokens.gemini || {}),
+      ...tokens,
+      ...(meta ? { _meta: meta } : {})
+    };
+    this.credentials.gemini = {
+      ...(this.credentials.gemini || {}),
+      preferredAuthMode: 'google_login'
+    };
+    await this.saveTokens();
+    await this.saveCredentials();
+  }
+
+  async saveYouTubeTokens(tokens, meta = null) {
+    this.tokens.youtube = {
+      ...(this.tokens.youtube || {}),
+      ...tokens,
+      ...(meta ? { _meta: meta } : {})
+    };
+    await this.saveTokens();
+  }
+
+  async disconnectYouTube() {
+    const previous = this.tokens?.youtube || null;
+    const revoke = previous ? await revokeGoogleToken(previous) : { revoked: false, reason: 'no_token' };
+    delete this.tokens.youtube;
+    await this.saveTokens();
+    return { disconnected: true, revoke };
+  }
+
+  async disconnectGeminiOAuth() {
+    const previous = this.tokens?.gemini || null;
+    const revoke = previous ? await revokeGoogleToken(previous) : { revoked: false, reason: 'no_token' };
+    delete this.tokens.gemini;
+    if (this.credentials?.gemini?.preferredAuthMode === 'google_login') {
+      delete this.credentials.gemini.preferredAuthMode;
+    }
+    await this.saveTokens();
+    await this.saveCredentials();
+    return { disconnected: true, revoke };
+  }
+
+  async saveGeminiApiKey({ apiKey, model } = {}) {
+    this.credentials.gemini = {
+      ...(this.credentials.gemini || {}),
+      apiKey: String(apiKey || '').trim(),
+      model: String(model || this.credentials.gemini?.model || GEMINI_DEFAULT_MODEL).trim(),
+      preferredAuthMode: 'api_key'
+    };
+    await this.saveCredentials();
+  }
+
+  async disconnectGeminiApiKey() {
+    if (this.credentials?.gemini) {
+      delete this.credentials.gemini.apiKey;
+      if (this.credentials.gemini.preferredAuthMode === 'api_key') {
+        delete this.credentials.gemini.preferredAuthMode;
+      }
+      if (!Object.keys(this.credentials.gemini).length) delete this.credentials.gemini;
+    }
+    await this.saveCredentials();
+    return { disconnected: true };
+  }
+
+  async saveOpenAIApiKey({ apiKey, model } = {}) {
+    this.credentials.openai = {
+      apiKey: String(apiKey || '').trim(),
+      model: String(model || this.credentials.openai?.model || PROVIDERS.openai.defaultModel).trim()
+    };
+    await this.saveCredentials();
+  }
+
+  async disconnectOpenAI() {
+    delete this.credentials.openai;
+    await this.saveCredentials();
+    return { disconnected: true };
+  }
+
+  getAuthStatus() {
+    const ytClient = getOAuthClientConfig(this.credentials, 'youtube');
+    const gmClient = getOAuthClientConfig(this.credentials, 'gemini');
+    const ytMeta = this.tokens?.youtube?._meta || null;
+    const gmMeta = this.tokens?.gemini?._meta || null;
+    const hasGmKey = Boolean(this.credentials?.gemini?.apiKey || (this.allowEnvFallback && process.env.GEMINI_API_KEY));
+    const hasGmOAuth = this.hasGeminiOAuth();
+    const hasOpenAIKey = Boolean(this.credentials?.openai?.apiKey || (this.allowEnvFallback && process.env.OPENAI_API_KEY));
+    const preferredGeminiMode = this.credentials?.gemini?.preferredAuthMode || null;
+    const activeGeminiMode = preferredGeminiMode === 'google_login' && hasGmOAuth
+      ? 'google_login'
+      : hasGmKey
+        ? 'api_key'
+        : hasGmOAuth
+          ? 'google_login'
+          : null;
+
+    return {
+      youtube: {
+        oauthClientConfigured: Boolean(ytClient?.client_id && ytClient?.client_secret),
+        oauthClientSource: ytClient?.source || null,
+        connected: this.hasYouTubeAuth(),
+        accountEmail: ytMeta?.email || null,
+        accountName: ytMeta?.name || null,
+        channelId: ytMeta?.channelId || null,
+        channelTitle: ytMeta?.channelTitle || null,
+        channelAvatar: ytMeta?.channelAvatar || null,
+        connectedAt: ytMeta?.connectedAt || null
+      },
+      gemini: {
+        oauthClientConfigured: Boolean(gmClient?.client_id && gmClient?.client_secret),
+        oauthClientSource: gmClient?.source || null,
+        oauthConnected: hasGmOAuth,
+        oauthAccountEmail: gmMeta?.email || null,
+        oauthAccountName: gmMeta?.name || null,
+        oauthConnectedAt: gmMeta?.connectedAt || null,
+        oauthProjectId: this.credentials?.gemini?.oauthProjectId || this.credentials?.geminiOAuth?.projectId || null,
+        apiKeyConfigured: hasGmKey,
+        apiKeySource: this.credentials?.gemini?.apiKey ? 'credentials' : (this.allowEnvFallback && process.env.GEMINI_API_KEY ? 'env' : null),
+        model: this.credentials?.gemini?.model || process.env.GEMINI_MODEL || GEMINI_DEFAULT_MODEL,
+        activeMode: activeGeminiMode,
+        connected: Boolean(activeGeminiMode)
+      },
+      openai: {
+        optional: true,
+        connected: hasOpenAIKey,
+        apiKeySource: this.credentials?.openai?.apiKey ? 'credentials' : (this.allowEnvFallback && process.env.OPENAI_API_KEY ? 'env' : null),
+        model: this.credentials?.openai?.model || process.env.OPENAI_MODEL || PROVIDERS.openai.defaultModel,
+        googleSignInSupported: false,
+        note: 'Optional — not needed when Gemini is connected. OpenAI API requires an API key (no consumer Google OAuth for API access).'
+      }
+    };
+  }
+
+  getGeminiScopes() {
+    return [...GOOGLE_GEMINI_SCOPES];
   }
 
   getYouTubeClient() {
@@ -588,6 +773,7 @@ class CredentialManager {
     if (
       this.credentials.openai?.apiKey ||
       this.credentials.gemini?.apiKey ||
+      hasGeminiOAuthTokens(this) ||
       this.credentials.aiProvider?.apiKey ||
       (this.credentials.aiProvider?.provider && PROVIDERS[this.credentials.aiProvider.provider]?.local)
     ) {
@@ -623,11 +809,13 @@ class CredentialManager {
   getSafeCredentialSummary() {
     return {
       workspaceId: this.workspaceId,
-      youtubeConfigured: Boolean(this.credentials.youtube?.client_id),
-      youtubeAuthenticated: Boolean(this.credentials.youtube && this.tokens.youtube),
+      youtubeConfigured: Boolean(getOAuthClientConfig(this.credentials, 'youtube')?.client_id),
+      youtubeAuthenticated: this.hasYouTubeAuth(),
+      geminiOAuthAuthenticated: this.hasGeminiOAuth(),
       dedicatedAIProvider: Boolean(
         this.credentials.openai?.apiKey ||
         this.credentials.gemini?.apiKey ||
+        hasGeminiOAuthTokens(this) ||
         this.credentials.aiProvider?.provider
       ),
       effectiveAIProvider: this.hasAITextProvider(),

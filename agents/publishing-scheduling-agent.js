@@ -157,6 +157,7 @@ class PublishingSchedulingAgent {
       await this.syncShortStatus(scheduleEntry, 'uploading');
       
       let uploadResult;
+      delete scheduleEntry.scheduledUpload;
       try {
         uploadResult = await this.uploadToYouTube(scheduleEntry, options);
       } catch (error) {
@@ -175,25 +176,49 @@ class PublishingSchedulingAgent {
         }
         throw error;
       }
-      
-      // Update database
-      scheduleEntry.status = 'published';
-      scheduleEntry.publishedAt = new Date().toISOString();
+
+      const scheduledFuture = typeof scheduleEntry.scheduledUpload === 'boolean'
+        ? scheduleEntry.scheduledUpload
+        : this.isFutureScheduledUpload(scheduleEntry, options);
+      delete scheduleEntry.scheduledUpload;
+
+      // Update database: future-scheduled uploads stay in `uploaded` (Scheduled on YouTube)
+      // until their publishAt timestamp passes; YouTube publishes them automatically!
       scheduleEntry.youtubeId = uploadResult.id;
       scheduleEntry.youtubeUrl = `https://www.youtube.com/watch?v=${uploadResult.id}`;
-      
-      await this.db.updateScheduleEntry(scheduleEntry);
-      await this.syncShortStatus(scheduleEntry, 'published');
-      
-      // Remove from queue
-      this.publishQueue = this.publishQueue.filter(entry => entry.productionId !== scheduleEntry.productionId);
-      
-      this.logger.success(`Content published: ${scheduleEntry.youtubeUrl}`);
+      scheduleEntry.youtubeStudioUrl = `https://studio.youtube.com/video/${uploadResult.id}/edit`;
+      scheduleEntry.error = null;
+
+      if (scheduledFuture) {
+        scheduleEntry.status = 'uploaded';
+        scheduleEntry.publishedAt = null;
+        await this.db.updateScheduleEntry(scheduleEntry);
+        await this.syncShortStatus(scheduleEntry, 'uploaded');
+        await this.db.updateProductionStatus?.(scheduleEntry.productionId, 'uploaded');
+        const idx = this.publishQueue.findIndex(entry => entry.productionId === scheduleEntry.productionId || entry.id === scheduleEntry.id);
+        if (idx >= 0) this.publishQueue[idx] = scheduleEntry;
+        else this.publishQueue.push(scheduleEntry);
+        this.logger.success(`Content uploaded and scheduled directly on YouTube (${scheduleEntry.publishTime}): ${scheduleEntry.youtubeUrl}`);
+      } else {
+        scheduleEntry.status = 'published';
+        scheduleEntry.publishedAt = new Date().toISOString();
+        await this.db.updateScheduleEntry(scheduleEntry);
+        await this.syncShortStatus(scheduleEntry, 'published');
+        await this.db.updateProductionStatus?.(scheduleEntry.productionId, 'published');
+        this.publishQueue = this.publishQueue.filter(entry => entry.productionId !== scheduleEntry.productionId);
+        this.logger.success(`Content published: ${scheduleEntry.youtubeUrl}`);
+      }
       return scheduleEntry;
     } catch (error) {
       this.logger.error('Failed to publish content:', error);
       throw error;
     }
+  }
+
+  isFutureScheduledUpload(scheduleEntry, options = {}) {
+    if (options.publishNow) return false;
+    const publishTime = new Date(scheduleEntry?.publishTime).getTime();
+    return Number.isFinite(publishTime) && publishTime > Date.now() + 60000;
   }
 
   async uploadToYouTube(scheduleEntry, options = {}) {
@@ -205,7 +230,9 @@ class PublishingSchedulingAgent {
     const safeMetadata = validation.value;
     
     // Prepare video metadata
-    const requestedPrivacy = metadata.privacyStatus || process.env.DEFAULT_PRIVACY_STATUS || 'private';
+    const requestedPrivacy = ['private', 'unlisted', 'public'].includes(metadata.privacyStatus)
+      ? metadata.privacyStatus
+      : (process.env.DEFAULT_PRIVACY_STATUS || 'public');
     const scheduledFor = new Date(scheduleEntry.publishTime);
     const futureSchedule = !options.publishNow && Number.isFinite(scheduledFor.getTime()) && scheduledFor.getTime() > Date.now() + 60000;
     const videoMetadata = {
@@ -218,12 +245,15 @@ class PublishingSchedulingAgent {
         defaultAudioLanguage: safeMetadata.defaultAudioLanguage
       },
       status: {
+        // YouTube Data API requires privacyStatus='private' when publishAt is set;
+        // YouTube automatically flips it to public at publishAt!
         privacyStatus: futureSchedule ? 'private' : requestedPrivacy,
         selfDeclaredMadeForKids: false,
         containsSyntheticMedia: metadata.containsSyntheticMedia === true
       }
     };
-    if (futureSchedule) videoMetadata.status.publishAt = scheduleEntry.publishTime;
+    if (futureSchedule) videoMetadata.status.publishAt = scheduledFor.toISOString();
+    scheduleEntry.scheduledUpload = futureSchedule;
     
     // Resolve the file before marking the network upload as attempted.
     const videoStream = await this.getVideoStream(metadata.video.path);
@@ -277,7 +307,8 @@ class PublishingSchedulingAgent {
 
   async reconcileUploadedVideo(scheduleEntry) {
     const response = await this.youtube.videos.list({ part: 'id,status', id: scheduleEntry.youtubeId });
-    if (!response.data.items?.some(video => video.id === scheduleEntry.youtubeId)) {
+    const video = response.data.items?.find(item => item.id === scheduleEntry.youtubeId);
+    if (!video) {
       scheduleEntry.status = 'reconciliation_required';
       scheduleEntry.error = 'The recorded YouTube video ID could not be verified';
       await this.db.updateScheduleEntry(scheduleEntry);
@@ -287,10 +318,21 @@ class PublishingSchedulingAgent {
       error.code = 'UPLOAD_OUTCOME_UNKNOWN';
       throw error;
     }
+    const ytPublishAt = video.status?.publishAt ? new Date(video.status.publishAt).getTime() : NaN;
+    const stillScheduledOnYT = video.status?.privacyStatus === 'private' && Number.isFinite(ytPublishAt) && ytPublishAt > Date.now() + 30000;
+    scheduleEntry.youtubeUrl = scheduleEntry.youtubeUrl || `https://www.youtube.com/watch?v=${scheduleEntry.youtubeId}`;
+    scheduleEntry.youtubeStudioUrl = `https://studio.youtube.com/video/${scheduleEntry.youtubeId}/edit`;
+    scheduleEntry.error = null;
+    if (stillScheduledOnYT) {
+      scheduleEntry.status = 'uploaded';
+      scheduleEntry.publishTime = new Date(ytPublishAt).toISOString();
+      await this.db.updateScheduleEntry(scheduleEntry);
+      await this.syncShortStatus(scheduleEntry, 'uploaded');
+      this.logger.info(`Confirmed video is scheduled on YouTube for ${scheduleEntry.publishTime}: ${scheduleEntry.youtubeUrl}`);
+      return scheduleEntry;
+    }
     scheduleEntry.status = 'published';
     scheduleEntry.publishedAt = scheduleEntry.publishedAt || new Date().toISOString();
-    scheduleEntry.youtubeUrl = scheduleEntry.youtubeUrl || `https://www.youtube.com/watch?v=${scheduleEntry.youtubeId}`;
-    scheduleEntry.error = null;
     await this.db.updateScheduleEntry(scheduleEntry);
     await this.syncShortStatus(scheduleEntry, 'published');
     this.publishQueue = this.publishQueue.filter(entry => entry.productionId !== scheduleEntry.productionId);
